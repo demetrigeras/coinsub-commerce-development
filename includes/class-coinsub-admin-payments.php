@@ -38,13 +38,50 @@ class CoinSub_Admin_Payments {
     }
     
     /**
+     * Get whitelabel branding class
+     */
+    private function get_branding() {
+        if (!class_exists('CoinSub_Whitelabel_Branding')) {
+            require_once plugin_dir_path(__FILE__) . 'class-coinsub-whitelabel-branding.php';
+        }
+        return new CoinSub_Whitelabel_Branding();
+    }
+    
+    /**
+     * Check if settings are saved (merchant ID and API key exist)
+     */
+    private function are_settings_saved() {
+        $gateway_settings = get_option('woocommerce_coinsub_settings', array());
+        $merchant_id = isset($gateway_settings['merchant_id']) ? trim($gateway_settings['merchant_id']) : '';
+        $api_key = isset($gateway_settings['api_key']) ? trim($gateway_settings['api_key']) : '';
+        return !empty($merchant_id) && !empty($api_key);
+    }
+    
+    /**
+     * Get company name for display (whitelabel if settings saved, otherwise default)
+     */
+    private function get_display_company_name() {
+        // Only use whitelabel branding if settings are saved
+        if (!$this->are_settings_saved()) {
+            return 'Coinsub';
+        }
+        
+        // Settings are saved - try to get whitelabel branding
+        $branding = $this->get_branding();
+        $branding_data = $branding->get_branding(false);
+        return !empty($branding_data['company']) ? $branding_data['company'] : 'Coinsub';
+    }
+    
+    /**
      * Add admin menu item
      */
     public function add_admin_menu() {
+        $menu_title = __('Coinsub Payments', 'coinsub');
+        
         add_submenu_page(
             'woocommerce',
-            __('Coinsub Payments', 'coinsub'),
-            __('Coinsub Payments', 'coinsub'),
+            $menu_title,
+            $menu_title,
             'manage_woocommerce',
             'coinsub-payments',
             array($this, 'render_payments_page')
@@ -66,6 +103,8 @@ class CoinSub_Admin_Payments {
      * Render payments management page
      */
     public function render_payments_page() {
+        $page_title = __('Coinsub Payments', 'coinsub');
+        
         // Get payments from API
         $api_client = $this->get_api_client();
         $payments_response = $api_client ? $api_client->get_all_payments() : null;
@@ -76,11 +115,18 @@ class CoinSub_Admin_Payments {
         }
         
         $payments = array();
-        if (!is_wp_error($payments_response) && isset($payments_response['data']) && is_array($payments_response['data'])) {
+        if (!is_wp_error($payments_response)) {
+            if (isset($payments_response['data']) && is_array($payments_response['data'])) {
             $payments = $payments_response['data'];
-        } elseif (!is_wp_error($payments_response) && is_array($payments_response)) {
+            } elseif (is_array($payments_response)) {
             // Sometimes the API might return the array directly without 'data' wrapper
             $payments = $payments_response;
+            } else {
+                // API returned something unexpected - log it
+                error_log('⚠️ CoinSub Payments: Unexpected API response format: ' . json_encode($payments_response));
+            }
+        } else {
+            error_log('❌ CoinSub Payments: API error - ' . $payments_response->get_error_message());
         }
         
         // Match payments with WooCommerce orders
@@ -89,10 +135,10 @@ class CoinSub_Admin_Payments {
         ?>
         <div class="wrap">
             <h1 class="wp-heading-inline">
-                <img src="<?php echo esc_url(COINSUB_PLUGIN_URL . 'images/coinsub.png'); ?>" 
+                <img src="<?php echo esc_url(COINSUB_PLUGIN_URL . 'images/coinsub.svg'); ?>" 
                      style="height: 30px; vertical-align: middle; margin-right: 10px;" 
                      alt="Coinsub" />
-                <?php _e('Coinsub Payments', 'coinsub'); ?>
+                <?php echo esc_html($page_title); ?>
             </h1>
             
             <hr class="wp-header-end">
@@ -107,70 +153,84 @@ class CoinSub_Admin_Payments {
                     <p><?php _e('No payments found.', 'coinsub'); ?></p>
                 </div>
             <?php else: ?>
-                <table class="wp-list-table widefat fixed striped" style="margin-top: 20px;">
-                    <thead>
-                        <tr>
-                            <th><?php _e('Order', 'coinsub'); ?></th>
-                            <th><?php _e('Customer', 'coinsub'); ?></th>
-                            <th><?php _e('Amount', 'coinsub'); ?></th>
-                            <th><?php _e('Status', 'coinsub'); ?></th>
-                            <th><?php _e('Transaction Hash', 'coinsub'); ?></th>
-                            <th><?php _e('Date', 'coinsub'); ?></th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        <?php foreach ($payments_with_orders as $payment): ?>
-                        <tr>
-                            <td>
-                                <?php if ($payment['order']): ?>
-                                    <a href="<?php echo esc_url(admin_url('post.php?post=' . $payment['order']->get_id() . '&action=edit')); ?>">
-                                        #<?php echo esc_html($payment['order']->get_order_number()); ?>
-                                    </a>
-                                <?php else: ?>
-                                    <span style="color: #999;">—</span>
-                                <?php endif; ?>
-                            </td>
-                            <td>
-                                <?php if ($payment['order']): ?>
-                                    <?php echo esc_html($payment['customer_name']); ?><br>
-                                    <small><?php echo esc_html($payment['customer_email']); ?></small>
-                                <?php else: ?>
-                                    <?php echo esc_html($payment['customer_email'] ?? $payment['customer_name'] ?? '—'); ?>
-                                <?php endif; ?>
-                            </td>
-                            <td>
-                                <?php 
-                                $amount = isset($payment['amount']) ? (float)$payment['amount'] : 0;
-                                $currency = isset($payment['currency']) ? $payment['currency'] : 'USD';
-                                echo wc_price($amount, array('currency' => $currency)); 
-                                ?>
-                            </td>
-                            <td>
-                                <span class="payment-status status-<?php echo esc_attr(strtolower($payment['status'] ?? 'unknown')); ?>">
-                                    <?php echo esc_html(ucfirst($payment['status'] ?? 'Unknown')); ?>
-                                </span>
-                            </td>
-                            <td>
-                                <?php if (!empty($payment['transaction_hash'])): ?>
-                                    <code style="font-size: 11px;"><?php echo esc_html(substr($payment['transaction_hash'], 0, 20)) . '...'; ?></code>
-                                <?php else: ?>
-                                    <span style="color: #999;">—</span>
-                                <?php endif; ?>
-                            </td>
-                            <td>
-                                <?php 
-                                if (!empty($payment['created_at'])) {
-                                    $ts = is_numeric($payment['created_at']) ? (int)$payment['created_at'] : strtotime($payment['created_at']);
-                                    echo esc_html($ts ? date_i18n('Y-m-d h:i:s A', $ts) : $payment['created_at']);
-                                } else {
-                                    echo '—';
-                                }
-                                ?>
-                            </td>
-                        </tr>
-                        <?php endforeach; ?>
-                    </tbody>
-                </table>
+                <div class="coinsub-table-scroll">
+                    <table class="wp-list-table widefat fixed striped" style="margin-top: 20px; min-width: 900px;">
+                        <thead>
+                            <tr>
+                                <th style="width: 50px;"><?php _e('Order', 'coinsub'); ?></th>
+                                <th style="width: 300px;"><?php _e('Customer', 'coinsub'); ?></th>
+                                <th style="width: 100px;"><?php _e('Amount', 'coinsub'); ?></th>
+                                <th style="width: 100px;"><?php _e('Status', 'coinsub'); ?></th>
+                                <th style="width: 150px;"><?php _e('Transaction Hash', 'coinsub'); ?></th>
+                                <th><?php _e('Date', 'coinsub'); ?></th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <?php foreach ($payments_with_orders as $payment): ?>
+                            <tr style="height: 70px;">
+                                <td style="vertical-align: middle; width: 50px;">
+                                    <?php if ($payment['order']): ?>
+                                        <a style="font-weight: bold;" href="<?php echo esc_url(admin_url('post.php?post=' . $payment['order']->get_id() . '&action=edit')); ?>">
+                                            #<?php echo esc_html($payment['order']->get_order_number()); ?>
+                                        </a>
+                                    <?php else: ?>
+                                        <span style="color: #999;">—</span>
+                                    <?php endif; ?>
+                                </td>
+                                <td style="vertical-align: middle; width: 320px;">
+                                    <?php if ($payment['order']): ?>
+                                        <?php echo esc_html($payment['customer_name']); ?><br>
+                                        <small style="color: #222; font-size: 13px;"><?php echo esc_html($payment['customer_email']); ?></small>
+                                    <?php else: ?>
+                                        <?php echo esc_html($payment['customer_email'] ?? $payment['customer_name'] ?? '—'); ?>
+                                    <?php endif; ?>
+                                </td>
+                                <td style="vertical-align: middle; width: 100px;">
+                                    <?php 
+                                    $amount = isset($payment['amount']) ? (float)$payment['amount'] : 0;
+                                    $currency = isset($payment['currency']) ? $payment['currency'] : 'USD';
+    
+                                    $formatted_amount = number_format($amount, 2, '.', ',');
+    
+                                    echo $formatted_amount . ' ' . esc_html($currency);
+                                    ?>
+                                </td>
+                                <td style="vertical-align: middle; width: 100px;">
+                                    <span style="font-weight: bold;" class="payment-status status-<?php echo esc_attr(strtolower($payment['status'] ?? 'unknown')); ?>">
+                                        <?php echo esc_html(ucfirst($payment['status'] ?? 'Unknown')); ?>
+                                    </span>
+                                </td>
+                                <td style="vertical-align: middle; width: 150px;">
+                                    <?php if (!empty($payment['transaction_hash'])): ?>
+                                        <a style="font-weight: bold; text-decoration: underline;" href="<?php echo esc_url($payment['block_explorer_url']); ?>" target="_blank" > 
+                                            <?php echo esc_html(substr($payment['transaction_hash'], 0, 10)) . '...'; ?>
+                                        </a>
+                                    <?php else: ?>
+                                        <span style="color: #999;">—</span>
+                                    <?php endif; ?>
+                                </td>
+                                <td style="vertical-align: middle;">
+                                    <?php 
+                                    if (!empty($payment['created_at'])) {
+                                        $ts = is_numeric($payment['created_at']) ? (int)$payment['created_at'] : strtotime($payment['created_at']);
+                                        
+                                        if ($ts) {
+                                            $date = date_i18n('M d, Y', $ts);       // e.g., Nov 18, 2026
+                                            $time = date_i18n('h:i:s A', $ts);      // e.g., 03:37:27 PM
+                                            echo esc_html($date) . "<br>" . esc_html($time);
+                                        } else {
+                                            echo esc_html($payment['created_at']);
+                                        }
+                                    } else {
+                                        echo '—';
+                                    }
+                                    ?>
+                                </td>
+                            </tr>
+                            <?php endforeach; ?>
+                        </tbody>
+                    </table>
+                </div>
             <?php endif; ?>
         </div>
         
@@ -198,6 +258,11 @@ class CoinSub_Admin_Payments {
             background: #e2e3e5;
             color: #383d41;
         }
+        .coinsub-table-scroll {
+            overflow-x: auto;
+            -webkit-overflow-scrolling: touch;
+        }
+
         
         </style>
         
@@ -210,7 +275,19 @@ class CoinSub_Admin_Payments {
     private function match_payments_with_orders($payments) {
         $matched_payments = array();
         
+        // Ensure $payments is an array
+        if (!is_array($payments)) {
+            error_log('⚠️ CoinSub Payments: $payments is not an array, returning empty');
+            return array();
+        }
+        
         foreach ($payments as $payment) {
+            // Skip if payment is not an array
+            if (!is_array($payment)) {
+                error_log('⚠️ CoinSub Payments: Skipping invalid payment item (not an array)');
+                continue;
+            }
+            
             $order = null;
             $customer_name = '';
             $customer_email = '';
@@ -301,8 +378,12 @@ class CoinSub_Admin_Payments {
             
             // Log for debugging if still empty
             if (empty($created_at)) {
+                if (is_array($payment)) {
                 error_log('🔍 Payment data keys: ' . json_encode(array_keys($payment)));
                 error_log('🔍 Full payment data: ' . json_encode($payment));
+                } else {
+                    error_log('🔍 Payment data is not an array: ' . json_encode($payment));
+                }
             }
             
             // Normalize milliseconds timestamps to seconds if needed
@@ -322,6 +403,7 @@ class CoinSub_Admin_Payments {
                 'currency' => $payment['currency'] ?? 'USD',
                 'status' => $payment['status'] ?? 'unknown',
                 'transaction_hash' => $payment['transaction_hash'] ?? $payment['tx_hash'] ?? '',
+                'block_explorer_url' => $payment['block_explorer_url'] ?? '',
                 'created_at' => $created_at
             );
         }

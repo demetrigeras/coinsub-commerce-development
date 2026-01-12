@@ -1,11 +1,9 @@
 <?php
 /**
  * Plugin Name: Coinsub
- * Plugin URI: https://coinsub.io
  * Description: Accept cryptocurrency payments with Coinsub. Simple crypto payments for WooCommerce.
  * Version: 1.0.0
- * Author: CoinSub
- * Author URI: https://coinsub.io
+ * Author: Coinsub
  * License: GPL v2 or later
  * License URI: https://www.gnu.org/licenses/gpl-2.0.html
  * Text Domain: coinsub
@@ -38,16 +36,13 @@ if (!in_array('woocommerce/woocommerce.php', apply_filters('active_plugins', get
  * WooCommerce missing notice
  */
 function coinsub_woocommerce_missing_notice() {
-    echo '<div class="error"><p><strong>CoinSub</strong> requires WooCommerce to be installed and active.</p></div>';
+    echo '<div class="error"><p><strong>Coinsub</strong> requires WooCommerce to be installed and active.</p></div>';
 }
 
 /**
  * Initialize the plugin
  */
 function coinsub_commerce_init() {
-    // Load text domain
-    load_plugin_textdomain('coinsub', false, dirname(plugin_basename(__FILE__)) . '/languages');
-    
     // Ensure a per-site webhook secret exists
     if (!get_option('coinsub_webhook_secret')) {
         $secret = wp_generate_password(32, false, false);
@@ -55,6 +50,7 @@ function coinsub_commerce_init() {
     }
     
     // Include required files
+    require_once COINSUB_PLUGIN_DIR . 'includes/class-coinsub-plugin-installer.php'; // Auto-install required plugins
     require_once COINSUB_PLUGIN_DIR . 'includes/class-coinsub-api-client.php';
     require_once COINSUB_PLUGIN_DIR . 'includes/class-coinsub-payment-gateway.php';
     require_once COINSUB_PLUGIN_DIR . 'includes/class-coinsub-webhook-handler.php';
@@ -64,6 +60,7 @@ function coinsub_commerce_init() {
     require_once COINSUB_PLUGIN_DIR . 'includes/class-coinsub-subscriptions.php';
     require_once COINSUB_PLUGIN_DIR . 'includes/class-coinsub-admin-subscriptions.php';
     require_once COINSUB_PLUGIN_DIR . 'includes/class-coinsub-admin-payments.php';
+    require_once COINSUB_PLUGIN_DIR . 'includes/class-coinsub-review-page.php';
     
     // Register custom order status
     
@@ -82,6 +79,9 @@ function coinsub_commerce_init() {
     if (is_admin()) {
         new CoinSub_Admin_Logs();
     }
+
+    // Initialize review/brand explainer page
+    new CoinSub_Review_Page();
     
     // Force traditional checkout template (not block-based)
     add_action('template_redirect', 'coinsub_force_traditional_checkout');
@@ -89,17 +89,24 @@ function coinsub_commerce_init() {
 
 /**
  * Force traditional checkout template for CoinSub compatibility
+ * Only applies when CoinSub gateway is enabled
  */
 function coinsub_force_traditional_checkout() {
     if (is_checkout() && !is_wc_endpoint_url('order-pay')) {
-        // Remove block-based checkout and use shortcode
-        remove_action('woocommerce_before_checkout_form', 'woocommerce_checkout_form_wrapper_start');
-        remove_action('woocommerce_after_checkout_form', 'woocommerce_checkout_form_wrapper_end');
+        // Check if CoinSub gateway is enabled
+        $gateway_settings = get_option('woocommerce_coinsub_settings', array());
+        $coinsub_enabled = isset($gateway_settings['enabled']) && $gateway_settings['enabled'] === 'yes';
         
-        // Force shortcode checkout
-        add_filter('woocommerce_checkout_shortcode_tag', function() {
-            return 'woocommerce_checkout';
-        });
+        if ($coinsub_enabled) {
+            // Remove block-based checkout and use shortcode
+            remove_action('woocommerce_before_checkout_form', 'woocommerce_checkout_form_wrapper_start');
+            remove_action('woocommerce_after_checkout_form', 'woocommerce_checkout_form_wrapper_end');
+            
+            // Force shortcode checkout
+            add_filter('woocommerce_checkout_shortcode_tag', function() {
+                return 'woocommerce_checkout';
+            });
+        }
     }
 }
 
@@ -145,6 +152,14 @@ function coinsub_add_gateway_class($methods) {
 /**
  * Plugin activation
  */
+function coinsub_register_review_rewrite_rule() {
+    add_rewrite_rule(
+        '^coinsub-review/?$',
+        'index.php?coinsub_review=1',
+        'top'
+    );
+}
+
 function coinsub_commerce_activate() {
     // Add rewrite rules for webhook endpoint
     add_rewrite_rule(
@@ -152,6 +167,9 @@ function coinsub_commerce_activate() {
         'index.php?coinsub_webhook=1',
         'top'
     );
+
+    // Add rewrite for the review/branding explainer page
+    coinsub_register_review_rewrite_rule();
     
     // Flush rewrite rules
     flush_rewrite_rules();
@@ -170,6 +188,11 @@ add_action('plugins_loaded', 'coinsub_commerce_init');
 add_filter('woocommerce_payment_gateways', 'coinsub_add_gateway_class');
 add_action('before_woocommerce_init', 'coinsub_commerce_declare_hpos_compatibility');
 
+// Load plugin text domain on init hook (prevents translation loading warnings)
+add_action('init', function() {
+    load_plugin_textdomain('coinsub', false, dirname(plugin_basename(__FILE__)) . '/languages');
+}, 1);
+
 // Generate webhook secret on activation as well
 function coinsub_plugin_activate_secret() {
     if (!get_option('coinsub_webhook_secret')) {
@@ -180,50 +203,56 @@ function coinsub_plugin_activate_secret() {
 register_activation_hook(__FILE__, 'coinsub_plugin_activate_secret');
 
 
-// Force traditional checkout (disable blocks)
-add_filter('woocommerce_checkout_shortcode_tag', function() {
-    return 'woocommerce_checkout';
-});
-
-// Completely disable block-based checkout
+// Only disable block-based checkout if CoinSub gateway is enabled
+// This prevents conflicts with other payment plugins
 add_filter('woocommerce_feature_enabled', function($enabled, $feature) {
     if ($feature === 'checkout_block') {
-        return false; // Force disable checkout blocks
+        // Check if CoinSub gateway is enabled
+        $gateway_settings = get_option('woocommerce_coinsub_settings', array());
+        $coinsub_enabled = isset($gateway_settings['enabled']) && $gateway_settings['enabled'] === 'yes';
+        
+        // Only disable blocks if CoinSub is enabled
+        if ($coinsub_enabled) {
+            return false;
+        }
     }
     return $enabled;
 }, 10, 2);
 
-// Force classic checkout template
-add_filter('woocommerce_is_checkout_block', '__return_false');
-
-// Disable block-based checkout for CoinSub compatibility
-add_action('init', function() {
-    if (class_exists('WooCommerce')) {
-        // Force traditional checkout template
-        remove_action('woocommerce_checkout_form', 'woocommerce_checkout_form');
-        add_action('woocommerce_checkout_form', function() {
-            echo do_shortcode('[woocommerce_checkout]');
-        });
+// Force classic checkout template only when CoinSub is enabled
+add_filter('woocommerce_is_checkout_block', function($is_block) {
+    $gateway_settings = get_option('woocommerce_coinsub_settings', array());
+    $coinsub_enabled = isset($gateway_settings['enabled']) && $gateway_settings['enabled'] === 'yes';
+    
+    // Only force classic checkout if CoinSub is enabled
+    if ($coinsub_enabled) {
+        return false;
     }
-}, 999);
+    
+    return $is_block;
+});
 
-// Force gateway availability for debugging
-add_filter('woocommerce_available_payment_gateways', 'coinsub_force_availability', 999);
+// Force gateway availability for debugging (lower priority to avoid conflicts)
+// Only log on checkout page to reduce log noise
+add_filter('woocommerce_available_payment_gateways', 'coinsub_force_availability', 20);
 
 function coinsub_force_availability($gateways) {
-    $page_context = is_checkout() ? 'CHECKOUT' : (is_admin() ? 'ADMIN' : 'OTHER');
-    error_log('🔧 CoinSub - woocommerce_available_payment_gateways filter called on [' . $page_context . ']');
-    error_log('🔧 CoinSub - All available gateways: ' . implode(', ', array_keys($gateways)));
-    error_log('🔧 CoinSub - Total gateways count: ' . count($gateways));
-    
-    if (isset($gateways['coinsub'])) {
-        error_log('🔧 CoinSub - ✅ Gateway IS in available list! Coinsub should be visible!');
-        error_log('🔧 CoinSub - Gateway object type: ' . get_class($gateways['coinsub']));
-        error_log('🔧 CoinSub - Gateway title: ' . $gateways['coinsub']->title);
-        error_log('🔧 CoinSub - Gateway enabled: ' . $gateways['coinsub']->enabled);
-    } else {
-        error_log('🔧 CoinSub - ❌ Gateway NOT in available list! Being filtered out by WooCommerce!');
-        error_log('🔧 CoinSub - This means is_available() returned false OR gateway not registered');
+    // Only log detailed debug info on checkout page, not admin (reduces log noise)
+    if (is_checkout()) {
+        $page_context = 'CHECKOUT';
+        error_log('🔧 CoinSub - woocommerce_available_payment_gateways filter called on [' . $page_context . ']');
+        error_log('🔧 CoinSub - All available gateways: ' . implode(', ', array_keys($gateways)));
+        error_log('🔧 CoinSub - Total gateways count: ' . count($gateways));
+        
+        if (isset($gateways['coinsub'])) {
+            error_log('🔧 CoinSub - ✅ Gateway IS in available list! Coinsub should be visible!');
+            error_log('🔧 CoinSub - Gateway object type: ' . get_class($gateways['coinsub']));
+            error_log('🔧 CoinSub - Gateway title: ' . $gateways['coinsub']->title);
+            error_log('🔧 CoinSub - Gateway enabled: ' . $gateways['coinsub']->enabled);
+        } else {
+            error_log('🔧 CoinSub - ❌ Gateway NOT in available list! Being filtered out by WooCommerce!');
+            error_log('🔧 CoinSub - This means is_available() returned false OR gateway not registered');
+        }
     }
     
     return $gateways;
@@ -286,6 +315,17 @@ function coinsub_add_settings_link($links) {
     return $links;
 }
 
+// Remove default plugin page links (Visit plugin site, Review)
+add_filter('plugin_row_meta', 'coinsub_remove_plugin_meta_links', 10, 2);
+
+function coinsub_remove_plugin_meta_links($links, $file) {
+    if (strpos($file, 'coinsub.php') !== false || strpos($file, 'coinsub-commerce.php') !== false) {
+        // Remove all default meta links
+        return array();
+    }
+    return $links;
+}
+
 // AJAX handler for modal payment processing
 add_action('wp_ajax_coinsub_process_payment', 'coinsub_ajax_process_payment');
 add_action('wp_ajax_nopriv_coinsub_process_payment', 'coinsub_ajax_process_payment');
@@ -297,7 +337,7 @@ add_action('wp_ajax_coinsub_check_webhook_status', 'coinsub_ajax_check_webhook_s
 add_action('wp_ajax_nopriv_coinsub_check_webhook_status', 'coinsub_ajax_check_webhook_status');
 
 // Register AJAX handler for getting latest order URL
-add_action('wp_ajax_coinsub_get_latest_order_url', 'coinsub_ajax_get_latest_order_url');
+add_action('wp_ajax_coinsub_get_latest_order_', 'coinsub_ajax_get_latest_order_url');
 add_action('wp_ajax_nopriv_coinsub_get_latest_order_url', 'coinsub_ajax_get_latest_order_url');
 
 // WordPress Heartbeat for real-time webhook communication

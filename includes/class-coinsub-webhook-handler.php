@@ -134,6 +134,81 @@ class CoinSub_Webhook_Handler {
         error_log('CoinSub Webhook: Searching for order with origin ID: ' . $origin_id);
         $order = $this->find_order_by_purchase_session_id($origin_id);
         
+        if ($order) {
+            error_log('✅ CoinSub Webhook: Order found by purchase session ID: Order #' . $order->get_id());
+            error_log('CoinSub Webhook: Order status: ' . $order->get_status());
+            error_log('CoinSub Webhook: Order payment method: ' . $order->get_payment_method());
+        } else {
+            error_log('⚠️ CoinSub Webhook: Order NOT found by purchase session ID: ' . $origin_id);
+        }
+        
+        // For recurring payments, also try to find by agreement_id
+        if (!$order && isset($data['agreement_id'])) {
+            $agreement_id = $data['agreement_id'];
+            error_log('CoinSub Webhook: Order not found by origin ID, trying agreement ID: ' . $agreement_id);
+            
+            // Find subscription order by agreement_id
+            $orders_by_agreement = wc_get_orders(array(
+                'meta_key' => '_coinsub_agreement_id',
+                'meta_value' => $agreement_id,
+                'meta_compare' => '=',
+                'limit' => 1,
+                'orderby' => 'date',
+                'order' => 'ASC' // Get the first (original) subscription order
+            ));
+            
+            if (!empty($orders_by_agreement)) {
+                $order = $orders_by_agreement[0];
+                error_log('✅ CoinSub Webhook: Found subscription order #' . $order->get_id() . ' by agreement ID');
+            }
+        }
+        
+        // For transfer events (refunds), also try to find by payment_id or refund_id
+        if (!$order && $event_type === 'transfer' && isset($data['payment_id'])) {
+            $payment_id = $data['payment_id'];
+            error_log('CoinSub Webhook: Order not found by origin ID, trying payment ID for transfer: ' . $payment_id);
+            
+            // Find order by payment_id (for refunds)
+            $orders_by_payment = wc_get_orders(array(
+                'meta_key' => '_coinsub_payment_id',
+                'meta_value' => $payment_id,
+                'meta_compare' => '=',
+                'limit' => 1,
+                'orderby' => 'date',
+                'order' => 'DESC'
+            ));
+            
+            if (!empty($orders_by_payment)) {
+                $order = $orders_by_payment[0];
+                error_log('✅ CoinSub Webhook: Found order #' . $order->get_id() . ' by payment ID for transfer');
+            }
+        }
+        
+        // Also try to find by refund_id if this is a transfer event
+        if (!$order && $event_type === 'transfer' && isset($data['transfer_id'])) {
+            // Check all orders with pending refunds
+            $orders_with_refunds = wc_get_orders(array(
+                'meta_key' => '_coinsub_refund_pending',
+                'meta_value' => 'yes',
+                'meta_compare' => '=',
+                'limit' => 10,
+                'orderby' => 'date',
+                'order' => 'DESC'
+            ));
+            
+            // Try to match by payment_id in webhook data
+            if (!empty($orders_with_refunds) && isset($data['payment_id'])) {
+                foreach ($orders_with_refunds as $refund_order) {
+                    $order_payment_id = $refund_order->get_meta('_coinsub_payment_id');
+                    if ($order_payment_id === $data['payment_id']) {
+                        $order = $refund_order;
+                        error_log('✅ CoinSub Webhook: Found order #' . $order->get_id() . ' by matching payment ID with pending refund');
+                        break;
+                    }
+                }
+            }
+        }
+        
         if (!$order) {
             error_log('❌ CoinSub Webhook: Order not found for origin ID: ' . $origin_id);
             error_log('CoinSub Webhook: Event type: ' . $event_type);
@@ -201,7 +276,42 @@ class CoinSub_Webhook_Handler {
                 break;
                 
             case 'failed_payment':
-                $this->handle_payment_failed($order, $data);
+                // Check if this failed_payment is for THIS order's payment
+                $webhook_payment_id = $data['payment_id'] ?? null;
+                $order_payment_id = $order->get_meta('_coinsub_payment_id');
+                
+                // Only process failed_payment if:
+                // 1. Order is still pending/failed (not already successful)
+                // 2. AND the payment ID matches (this is the current order's payment, not a future one)
+                
+                $current_status = $order->get_status();
+                
+                // If order is already successful, always ignore (payment succeeded)
+                if (in_array($current_status, array('processing', 'completed', 'on-hold'))) {
+                    error_log('⚠️ CoinSub Webhook: Ignoring failed_payment webhook - order #' . $order->get_id() . ' is already ' . $current_status);
+                    error_log('⚠️ CoinSub Webhook: Payment was successful on-chain, ignoring failed_payment');
+                    
+                    $order->add_order_note(
+                        __('CoinSub: Ignored failed_payment webhook - payment already successful (order status: ' . $current_status . ')', 'coinsub')
+                    );
+                    $order->save();
+                } 
+                // If order is pending but payment IDs don't match, ignore (this is a future payment failure)
+                elseif ($order_payment_id && $webhook_payment_id && $order_payment_id !== $webhook_payment_id) {
+                    error_log('⚠️ CoinSub Webhook: Ignoring failed_payment webhook - payment ID mismatch');
+                    error_log('⚠️ CoinSub Webhook: Order payment ID: ' . $order_payment_id . ', Webhook payment ID: ' . $webhook_payment_id);
+                    error_log('⚠️ CoinSub Webhook: This failure is for a different payment (likely future subscription payment)');
+                    
+                    $order->add_order_note(
+                        __('CoinSub: Ignored failed_payment webhook - failure is for different payment ID (likely future subscription payment)', 'coinsub')
+                    );
+                    $order->save();
+                }
+                // Otherwise, this is a real failure for this order's payment
+                else {
+                    error_log('❌ CoinSub Webhook: Processing failed_payment for order #' . $order->get_id());
+                    $this->handle_payment_failed($order, $data);
+                }
                 break;
                 
             case 'cancellation':
@@ -228,9 +338,91 @@ class CoinSub_Webhook_Handler {
         error_log('🎉 CoinSub Webhook: Processing payment completion for order #' . $order->get_id());
         error_log('CoinSub Webhook: Current order status: ' . $order->get_status());
         
-        // Update WooCommerce order status - payment received, move to processing for consistency
-        $order->update_status('processing', __('Payment received via CoinSub', 'coinsub'));
-        error_log('CoinSub Webhook: Updated order status to processing');
+        // Check if this is a recurring payment for a subscription
+        $agreement_id = $data['agreement_id'] ?? null;
+        $is_subscription = $order->get_meta('_coinsub_is_subscription') === 'yes';
+        
+        // If this is a subscription payment and the order is already processed, it's a recurring payment
+        // We need to create a renewal order instead of updating the original
+        if ($is_subscription && $agreement_id) {
+            $existing_agreement_id = $order->get_meta('_coinsub_agreement_id');
+            $order_status = $order->get_status();
+            
+            // Check if this order is already completed/processing (meaning it's the original subscription order)
+            // and we have a matching agreement_id, then this is a recurring payment
+            if ($existing_agreement_id === $agreement_id && 
+                in_array($order_status, array('processing', 'completed', 'on-hold'))) {
+                
+                error_log('🔄 CoinSub Webhook: This is a recurring payment for subscription order #' . $order->get_id());
+                error_log('🔄 CoinSub Webhook: Creating renewal order...');
+                
+                // Create renewal order
+                $renewal_order = $this->create_renewal_order($order, $data);
+                
+                if ($renewal_order) {
+                    error_log('✅ CoinSub Webhook: Renewal order #' . $renewal_order->get_id() . ' created successfully');
+                    // Process the renewal order instead of the original
+                    $order = $renewal_order;
+                } else {
+                    error_log('❌ CoinSub Webhook: Failed to create renewal order, processing original order instead');
+                }
+            }
+        }
+        
+        // CRITICAL: Update WooCommerce order status based on shipping requirement
+        // Use wp_update_post directly as fallback if update_status fails
+        $current_status = $order->get_status();
+        error_log('CoinSub Webhook: Current order status BEFORE update: ' . $current_status);
+        error_log('CoinSub Webhook: Order needs shipping: ' . (method_exists($order, 'needs_shipping') && $order->needs_shipping() ? 'YES' : 'NO'));
+        
+        // Determine target status
+        $target_status = 'processing';
+        if (method_exists($order, 'needs_shipping') && !$order->needs_shipping()) {
+            $target_status = 'completed';
+        }
+        
+        error_log('CoinSub Webhook: Target status: ' . $target_status);
+        
+        // Update status with error handling
+        try {
+            $status_updated = $order->update_status($target_status, __('Payment received via CoinSub', 'coinsub'));
+            error_log('CoinSub Webhook: update_status() returned: ' . ($status_updated ? 'TRUE' : 'FALSE'));
+            
+            // Verify status was actually updated
+            $order->save(); // Ensure changes are persisted
+            $new_status = $order->get_status();
+            error_log('CoinSub Webhook: Order status AFTER update: ' . $new_status);
+            
+            if ($new_status !== $target_status) {
+                error_log('⚠️ CoinSub Webhook: WARNING - Status update may have failed! Expected: ' . $target_status . ', Got: ' . $new_status);
+                
+                // Try direct database update as fallback
+                wp_update_post(array(
+                    'ID' => $order->get_id(),
+                    'post_status' => 'wc-' . $target_status
+                ));
+                
+                // Reload order and verify
+                $order = wc_get_order($order->get_id());
+                $final_status = $order->get_status();
+                error_log('CoinSub Webhook: Final status after fallback update: ' . $final_status);
+                
+                if ($final_status === $target_status) {
+                    error_log('✅ CoinSub Webhook: Status updated successfully via fallback method');
+                } else {
+                    error_log('❌ CoinSub Webhook: CRITICAL - Status update failed even with fallback!');
+                    error_log('❌ CoinSub Webhook: This may be caused by another plugin blocking status updates');
+                }
+            } else {
+                error_log('✅ CoinSub Webhook: Status updated successfully to: ' . $target_status);
+            }
+        } catch (Exception $e) {
+            error_log('❌ CoinSub Webhook: Exception during status update: ' . $e->getMessage());
+            error_log('❌ CoinSub Webhook: Stack trace: ' . $e->getTraceAsString());
+        } catch (Error $e) {
+            error_log('❌ CoinSub Webhook: Fatal error during status update: ' . $e->getMessage());
+            error_log('❌ CoinSub Webhook: Stack trace: ' . $e->getTraceAsString());
+        }
         
         // Debug: Check payment method
         $payment_method = $order->get_payment_method();
@@ -348,12 +540,24 @@ class CoinSub_Webhook_Handler {
     
     /**
      * Handle payment failed
+     * Only called if order is NOT already in a successful state
      */
     private function handle_payment_failed($order, $data) {
-        $order->update_status('failed', __('Payment Failed', 'coinsub'));
+        error_log('❌ CoinSub Webhook: Processing payment failure for order #' . $order->get_id());
+        
+        $failure_reason = $data['failure_reason'] ?? 'Unknown';
+        error_log('❌ CoinSub Webhook: Failure reason: ' . $failure_reason);
+        
+        // Only mark as failed if order is still pending
+        // If it's already processing/completed, don't change it
+        $current_status = $order->get_status();
+        if (!in_array($current_status, array('processing', 'completed', 'on-hold'))) {
+            $order->update_status('failed', __('Payment Failed', 'coinsub'));
+        } else {
+            error_log('⚠️ CoinSub Webhook: Order #' . $order->get_id() . ' already ' . $current_status . ' - not changing to failed');
+        }
         
         // Add order note
-        $failure_reason = $data['failure_reason'] ?? 'Unknown';
         $order->add_order_note(
             sprintf(
                 __('CoinSub Payment Failed - Reason: %s', 'coinsub'),
@@ -363,7 +567,7 @@ class CoinSub_Webhook_Handler {
         
         // Store failure reason
         if (isset($data['failure_reason'])) {
-            $order->update_meta_data('_coinsub_failure_reason', $data['failure_reason']);
+            $order->update_meta_data('_coinsub_failure_reason', $failure_reason);
         }
         
         $order->save();
@@ -385,19 +589,57 @@ class CoinSub_Webhook_Handler {
      * Handle transfer completed
      */
     private function handle_transfer_completed($order, $data) {
-        $order->update_status('processing', __('Transfer completed via CoinSub', 'coinsub'));
+        error_log('🔄 CoinSub Webhook: Processing transfer completed for order #' . $order->get_id());
         
-        // Add order note
-        $transfer_id = $data['transfer_id'] ?? 'N/A';
+        // Check if this is a refund transfer
+        $payment_id = $data['payment_id'] ?? null;
+        $transfer_id = $data['transfer_id'] ?? null;
         $hash = $data['hash'] ?? 'N/A';
         
-        $order->add_order_note(
-            sprintf(
-                __('CoinSub transfer completed. Transfer ID: %s, Hash: %s', 'coinsub'),
-                $transfer_id,
+        // Check if this order has a pending refund
+        $refund_id = $order->get_meta('_coinsub_refund_id');
+        $refund_pending = $order->get_meta('_coinsub_refund_pending');
+        
+        // If this is a refund transfer (has refund_id or refund_pending flag)
+        if ($refund_pending === 'yes' || !empty($refund_id)) {
+            error_log('💰 CoinSub Webhook: This is a refund transfer - refund ID: ' . ($refund_id ?: 'N/A'));
+            
+            // Mark refund as successful
+            $order->update_meta_data('_coinsub_refund_status', 'completed');
+            $order->update_meta_data('_coinsub_refund_pending', 'no');
+            $order->update_meta_data('_coinsub_refund_transaction_hash', $hash);
+            
+            if ($transfer_id) {
+                $order->update_meta_data('_coinsub_refund_transfer_id', $transfer_id);
+            }
+            
+            // Add order note
+            $refund_note = sprintf(
+                __('✅ CoinSub Refund Completed: Transfer ID: %s, Transaction Hash: %s. Refund has been successfully sent to customer.', 'coinsub'),
+                $transfer_id ?: 'N/A',
                 $hash
-            )
-        );
+            );
+            $order->add_order_note($refund_note);
+            
+            // Update order status to refunded (if not already)
+            if ($order->get_status() !== 'refunded') {
+                $order->update_status('refunded', __('Refund completed via CoinSub', 'coinsub'));
+            }
+            
+            error_log('✅ CoinSub Webhook: Refund marked as successful for order #' . $order->get_id());
+        } else {
+            // Regular transfer (not a refund) - update order status
+            $order->update_status('processing', __('Transfer completed via CoinSub', 'coinsub'));
+            
+            // Add order note
+            $order->add_order_note(
+                sprintf(
+                    __('CoinSub transfer completed. Transfer ID: %s, Hash: %s', 'coinsub'),
+                    $transfer_id ?: 'N/A',
+                    $hash
+                )
+            );
+        }
         
         // Store transfer details
         if (isset($data['transfer_id'])) {
@@ -423,10 +665,47 @@ class CoinSub_Webhook_Handler {
      * Handle transfer failed
      */
     private function handle_transfer_failed($order, $data) {
-        $order->update_status('failed', __('Transfer failed via CoinSub', 'coinsub'));
+        error_log('❌ CoinSub Webhook: Processing transfer failed for order #' . $order->get_id());
         
-        // Add order note
-        $order->add_order_note(__('CoinSub transfer failed', 'coinsub'));
+        // Check if this is a refund transfer
+        $refund_id = $order->get_meta('_coinsub_refund_id');
+        $refund_pending = $order->get_meta('_coinsub_refund_pending');
+        
+        // If this is a refund transfer that failed
+        if ($refund_pending === 'yes' || !empty($refund_id)) {
+            error_log('💰 CoinSub Webhook: Refund transfer failed - refund ID: ' . ($refund_id ?: 'N/A'));
+            
+            // Mark refund as failed
+            $order->update_meta_data('_coinsub_refund_status', 'failed');
+            $order->update_meta_data('_coinsub_refund_pending', 'no');
+            
+            $failure_reason = $data['failure_reason'] ?? $data['error'] ?? 'Unknown error';
+            
+            // Add order note
+            $refund_note = sprintf(
+                __('❌ CoinSub Refund Failed: %s. The refund could not be processed. Please try again or process manually.', 'coinsub'),
+                $failure_reason
+            );
+            $order->add_order_note($refund_note);
+            
+            // Remove refunded status if it was set (refund failed)
+            // Note: WooCommerce might have already marked it as refunded, but we should note the failure
+            $current_status = $order->get_status();
+            if ($current_status === 'refunded') {
+                // Add note but keep refunded status - merchant will need to manually handle
+                error_log('⚠️ CoinSub Webhook: Order already marked as refunded, but refund transfer failed');
+            } else {
+                $order->update_status('refund-pending', __('Refund failed - manual processing required', 'coinsub'));
+            }
+            
+            error_log('❌ CoinSub Webhook: Refund marked as failed for order #' . $order->get_id());
+        } else {
+            // Regular transfer (not a refund) - update order status
+            $order->update_status('failed', __('Transfer failed via CoinSub', 'coinsub'));
+            
+            // Add order note
+            $order->add_order_note(__('CoinSub transfer failed', 'coinsub'));
+        }
         
         $order->save();
     }
@@ -597,10 +876,192 @@ class CoinSub_Webhook_Handler {
             '420' => 'Optimism Sepolia',
             '8453' => 'Base',
             '84532' => 'Base Sepolia',
-            '421613' => 'Arbitrum Nova'
+            '421613' => 'Arbitrum Nova',
+            '295' => 'Hedera Mainnet',
+            '296' => 'Hedera Testnet'
         );
         
         return isset($networks[$chain_id]) ? $networks[$chain_id] : 'Chain ID ' . $chain_id;
+    }
+    
+    /**
+     * Create a renewal order for recurring subscription payments
+     * 
+     * @param WC_Order $parent_order The original subscription order
+     * @param array $payment_data Webhook payment data
+     * @return WC_Order|false The renewal order or false on failure
+     */
+    private function create_renewal_order($parent_order, $payment_data) {
+        try {
+            error_log('🔄 CoinSub: Creating renewal order from parent order #' . $parent_order->get_id());
+            
+            // Create new order
+            $renewal_order = wc_create_order();
+            
+            if (is_wp_error($renewal_order) || !$renewal_order) {
+                error_log('❌ CoinSub: Failed to create renewal order');
+                return false;
+            }
+            
+            error_log('✅ CoinSub: Renewal order #' . $renewal_order->get_id() . ' created');
+            
+            // Copy customer information
+            $renewal_order->set_customer_id($parent_order->get_customer_id());
+            $renewal_order->set_billing_first_name($parent_order->get_billing_first_name());
+            $renewal_order->set_billing_last_name($parent_order->get_billing_last_name());
+            $renewal_order->set_billing_company($parent_order->get_billing_company());
+            $renewal_order->set_billing_address_1($parent_order->get_billing_address_1());
+            $renewal_order->set_billing_address_2($parent_order->get_billing_address_2());
+            $renewal_order->set_billing_city($parent_order->get_billing_city());
+            $renewal_order->set_billing_state($parent_order->get_billing_state());
+            $renewal_order->set_billing_postcode($parent_order->get_billing_postcode());
+            $renewal_order->set_billing_country($parent_order->get_billing_country());
+            $renewal_order->set_billing_email($parent_order->get_billing_email());
+            $renewal_order->set_billing_phone($parent_order->get_billing_phone());
+            
+            // Copy shipping information
+            if ($parent_order->has_shipping_address()) {
+                $renewal_order->set_shipping_first_name($parent_order->get_shipping_first_name());
+                $renewal_order->set_shipping_last_name($parent_order->get_shipping_last_name());
+                $renewal_order->set_shipping_company($parent_order->get_shipping_company());
+                $renewal_order->set_shipping_address_1($parent_order->get_shipping_address_1());
+                $renewal_order->set_shipping_address_2($parent_order->get_shipping_address_2());
+                $renewal_order->set_shipping_city($parent_order->get_shipping_city());
+                $renewal_order->set_shipping_state($parent_order->get_shipping_state());
+                $renewal_order->set_shipping_postcode($parent_order->get_shipping_postcode());
+                $renewal_order->set_shipping_country($parent_order->get_shipping_country());
+            }
+            
+            // Copy order items
+            foreach ($parent_order->get_items() as $item_id => $item) {
+                $product = $item->get_product();
+                
+                if (!$product) {
+                    error_log('⚠️ CoinSub: Product not found for item #' . $item_id . ', skipping');
+                    continue;
+                }
+                
+                $item_data = array(
+                    'name' => $item->get_name(),
+                    'quantity' => $item->get_quantity(),
+                    'total' => $item->get_total(),
+                    'subtotal' => $item->get_subtotal(),
+                    'tax_class' => $item->get_tax_class(),
+                    'product_id' => $product->get_id(),
+                    'variation_id' => $item->get_variation_id(),
+                );
+                
+                // Add variation attributes if it's a variation
+                if ($item->get_variation_id()) {
+                    foreach ($item->get_meta_data() as $meta) {
+                        if (strpos($meta->key, 'pa_') === 0 || strpos($meta->key, 'attribute_') === 0) {
+                            $item_data['variation'][$meta->key] = $meta->value;
+                        }
+                    }
+                }
+                
+                $renewal_order->add_product($product, $item->get_quantity(), $item_data);
+            }
+            
+            // Copy shipping methods
+            foreach ($parent_order->get_items('shipping') as $item_id => $shipping_item) {
+                $item = new WC_Order_Item_Shipping();
+                $item->set_method_id($shipping_item->get_method_id());
+                $item->set_method_title($shipping_item->get_method_title());
+                $item->set_instance_id($shipping_item->get_instance_id());
+                $item->set_total($shipping_item->get_total());
+                $item->set_total_tax($shipping_item->get_total_tax());
+                
+                // Copy shipping item meta
+                foreach ($shipping_item->get_meta_data() as $meta) {
+                    $item->add_meta_data($meta->key, $meta->value);
+                }
+                
+                $renewal_order->add_item($item);
+            }
+            
+            // Copy fees
+            foreach ($parent_order->get_items('fee') as $item_id => $fee_item) {
+                $fee = new WC_Order_Item_Fee();
+                $fee->set_name($fee_item->get_name());
+                $fee->set_total($fee_item->get_total());
+                $fee->set_tax_class($fee_item->get_tax_class());
+                $fee->set_tax_status($fee_item->get_tax_status());
+                $fee->set_total_tax($fee_item->get_total_tax());
+                $renewal_order->add_item($fee);
+            }
+            
+            // Set payment method
+            $renewal_order->set_payment_method('coinsub');
+            $renewal_order->set_payment_method_title('Pay with Coinsub');
+            
+            // Set currency
+            $renewal_order->set_currency($parent_order->get_currency());
+            
+            // Calculate totals
+            $renewal_order->calculate_totals();
+            
+            // Set parent/child relationship
+            $renewal_order->update_meta_data('_coinsub_parent_subscription_order', $parent_order->get_id());
+            $renewal_order->update_meta_data('_coinsub_is_renewal_order', 'yes');
+            $renewal_order->update_meta_data('_coinsub_agreement_id', $parent_order->get_meta('_coinsub_agreement_id'));
+            
+            // Track renewal orders in parent order
+            $renewal_orders = $parent_order->get_meta('_coinsub_renewal_orders');
+            if (!is_array($renewal_orders)) {
+                $renewal_orders = array();
+            }
+            $renewal_orders[] = $renewal_order->get_id();
+            $parent_order->update_meta_data('_coinsub_renewal_orders', $renewal_orders);
+            $parent_order->save();
+            
+            // Add order note
+            $renewal_order->add_order_note(
+                sprintf(
+                    __('Renewal order for subscription order #%s. Recurring payment received via CoinSub.', 'coinsub'),
+                    $parent_order->get_order_number()
+                )
+            );
+            
+            // Add note to parent order
+            $parent_order->add_order_note(
+                sprintf(
+                    __('Renewal order #%s created for recurring payment.', 'coinsub'),
+                    $renewal_order->get_order_number()
+                )
+            );
+            
+            // Store transaction details from webhook
+            $transaction_details = $payment_data['transaction_details'] ?? array();
+            if (isset($payment_data['payment_id'])) {
+                $renewal_order->update_meta_data('_coinsub_payment_id', $payment_data['payment_id']);
+            }
+            if (isset($transaction_details['transaction_id'])) {
+                $renewal_order->update_meta_data('_coinsub_transaction_id', $transaction_details['transaction_id']);
+            }
+            if (isset($transaction_details['transaction_hash'])) {
+                $renewal_order->update_meta_data('_coinsub_transaction_hash', $transaction_details['transaction_hash']);
+            }
+            if (isset($transaction_details['chain_id'])) {
+                $renewal_order->update_meta_data('_coinsub_chain_id', $transaction_details['chain_id']);
+            }
+            if (isset($transaction_details['network'])) {
+                $renewal_order->update_meta_data('_coinsub_network_name', $transaction_details['network']);
+            }
+            if (isset($transaction_details['explorer_url'])) {
+                $renewal_order->update_meta_data('_coinsub_explorer_url', $transaction_details['explorer_url']);
+            }
+            
+            $renewal_order->save();
+            
+            error_log('✅ CoinSub: Renewal order #' . $renewal_order->get_id() . ' created and linked to parent #' . $parent_order->get_id());
+            
+            return $renewal_order;
+            
+        } catch (Exception $e) {
+            error_log('❌ CoinSub: Error creating renewal order: ' . $e->getMessage());
+            return false;
+        }
     }
 
     // Note: We intentionally leave any other orders in on-hold state; no auto-cancel

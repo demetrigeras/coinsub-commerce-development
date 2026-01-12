@@ -6,7 +6,7 @@
 echo "🚀 Creating Coinsub Commerce Plugin Package..."
 
 # Create package directory
-PACKAGE_DIR="coinsub-commerce-plugin"
+PACKAGE_DIR="coinsub-dev"
 mkdir -p "$PACKAGE_DIR"
 
 # Copy main plugin file
@@ -93,7 +93,7 @@ EOF
 # Create zip package
 echo "📦 Creating ZIP package..."
 cd "$PACKAGE_DIR"
-zip -r "../coinsub-commerce.zip" . -x "*.DS_Store" "*.git*"
+zip -r "../coinsub-dev.zip" . -x "*.DS_Store" "*.git*"
 cd ..
 
 # Clean up
@@ -101,11 +101,11 @@ echo "🧹 Cleaning up..."
 rm -rf "$PACKAGE_DIR"
 
 echo "✅ Plugin package created successfully!"
-echo "📁 Package: coinsub-commerce.zip"
-echo "📋 Size: $(du -h coinsub-commerce.zip | cut -f1)"
+echo "📁 Package: coinsub-dev.zip"
+echo "📋 Size: $(du -h coinsub-dev.zip | cut -f1)"
 echo ""
 echo "🚀 Ready for deployment!"
-echo "1. Upload coinsub-commerce.zip to WordPress"
+echo "1. Upload coinsub-dev.zip to WordPress"
 echo "2. Activate the plugin"
 echo "3. Configure settings in WooCommerce"
 echo "4. Set up webhook in Coinsub dashboard"

@@ -70,10 +70,16 @@ class CoinSub_API_Client {
      * Create a purchase session
      */
     public function create_purchase_session($order_data) {
+        error_log('XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX');
+        error_log('XXX CREATE PURCHASE SESSION CALLED XXX');
+        error_log('XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX');
+        
         // Purchase session uses base v1 URL
         $endpoint = rtrim($this->api_base_url, '/') . '/purchase/session/start';
-        error_log('🌐 CoinSub API - Calling: ' . $endpoint);
-        error_log('🌐 CoinSub API - Amount: ' . $order_data['amount']);
+        
+        error_log('API Base URL: ' . $this->api_base_url);
+        error_log('Full Endpoint: ' . $endpoint);
+        error_log('Order Amount: ' . $order_data['amount'] . ' ' . $order_data['currency']);
         
         $payload = array(
             'name' => $order_data['name'],
@@ -102,9 +108,7 @@ class CoinSub_API_Client {
         
         error_log('🌐 CoinSub API - Full Payload: ' . json_encode($payload));
         error_log('🌐 CoinSub API - Success URL being sent: ' . ($payload['success_url'] ?? 'NOT SET'));
-        error_log('🌐 CoinSub API - Cancel URL being sent: ' . ($payload['cancel_url'] ?? 'NOT SET'));
-        error_log('🌐 CoinSub API - Failure URL being sent: ' . ($payload['failure_url'] ?? 'NOT SET'));
-        
+      
         $headers = array(
             'Content-Type' => 'application/json',
             'Merchant-ID' => $this->merchant_id,
@@ -136,11 +140,13 @@ class CoinSub_API_Client {
         $purchase_session_id = $data['data']['purchase_session_id'] ?? null;
         $checkout_url = $data['data']['url'] ?? null;
         
-        error_log('🌐 CoinSub API - Purchase session response data: ' . json_encode($data));
-        error_log('🌐 CoinSub API - Extracted session ID: ' . $purchase_session_id);
-        error_log('🌐 CoinSub API - Extracted checkout URL: ' . $checkout_url);
-        error_log('🌐 CoinSub API - Full response body: ' . $body);
-        
+        error_log('XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX');
+        error_log('XXX API RESPONSE RECEIVED XXX');
+        error_log('Session ID: ' . $purchase_session_id);
+        error_log('CHECKOUT URL FROM API: ' . $checkout_url);
+        error_log('FINAL CHECKOUT URL: ' . $checkout_url);
+        error_log('XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX');
+     
         // Remove 'sess_' prefix if present (CoinSub returns sess_UUID but checkout needs just UUID)
         if ($purchase_session_id && strpos($purchase_session_id, 'sess_') === 0) {
             $purchase_session_id = substr($purchase_session_id, 5); // Remove 'sess_' prefix
@@ -282,7 +288,8 @@ class CoinSub_API_Client {
     public function refund_transfer_request($to_address, $amount, $chain_id, $token_symbol) {
         $endpoint = rtrim($this->api_base_url, '/') . '/merchants/transfer/request';
         
-        // Debug API key
+        // Debug API key and endpoint
+        error_log('🔑 CoinSub Refund API - Full URL: ' . $endpoint);
         error_log('🔑 CoinSub Refund API - API Key: ' . ($this->api_key ? 'SET' : 'NOT SET'));
         error_log('🔑 CoinSub Refund API - Merchant ID: ' . ($this->merchant_id ?: 'NOT SET'));
         
@@ -315,6 +322,12 @@ class CoinSub_API_Client {
     public function get_all_payments() {
         $endpoint = rtrim($this->api_base_url, '/') . '/payments/all';
         
+        // Log API request details
+        error_log('🔍 CoinSub API - Get All Payments');
+        error_log('🔍 Endpoint: ' . $endpoint);
+        error_log('🔍 Merchant ID: ' . (empty($this->merchant_id) ? 'EMPTY!' : substr($this->merchant_id, 0, 8) . '...'));
+        error_log('🔍 API Key: ' . (empty($this->api_key) ? 'EMPTY!' : 'SET'));
+        
         $headers = array(
             'Content-Type' => 'application/json',
             'Merchant-ID' => $this->merchant_id,
@@ -324,14 +337,21 @@ class CoinSub_API_Client {
         $response = wp_remote_get($endpoint, array('headers' => $headers, 'timeout' => 30));
         
         if (is_wp_error($response)) {
+            error_log('❌ CoinSub API - WP Error: ' . $response->get_error_message());
             return new WP_Error('api_error', $response->get_error_message());
         }
         
+        $response_code = wp_remote_retrieve_response_code($response);
         $body = wp_remote_retrieve_body($response);
         $data = json_decode($body, true);
         
-        if (wp_remote_retrieve_response_code($response) !== 200) {
-            return new WP_Error('api_error', isset($data['error']) ? $data['error'] : 'API request failed');
+        error_log('🔍 Response Code: ' . $response_code);
+        error_log('🔍 Response Body: ' . substr($body, 0, 500));
+        
+        if ($response_code !== 200) {
+            $error_message = isset($data['error']) ? $data['error'] : 'API request failed';
+            error_log('❌ CoinSub API - Error: ' . $error_message);
+            return new WP_Error('api_error', $error_message);
         }
         
         return $data;
@@ -361,6 +381,200 @@ class CoinSub_API_Client {
         if (wp_remote_retrieve_response_code($response) !== 200) {
             return new WP_Error('api_error', isset($data['error']) ? $data['error'] : 'API request failed');
         }
+        
+        return $data;
+    }
+
+    /**
+     * Get merchant info (checks if submerchant and returns parent merchant ID)
+     * Route: GET /v1/environment-variables/merchant-info
+     * Only requires Merchant-ID header (no API key needed)
+     */
+    public function get_merchant_info($merchant_id) {
+        $endpoint = rtrim($this->api_base_url, '/') . '/environment-variables/merchant-info';
+        
+        error_log('═══════════════════════════════════════════════════════════');
+        error_log('CoinSub API: 🌐🌐🌐 MERCHANT INFO API CALL 🌐🌐🌐');
+        error_log('═══════════════════════════════════════════════════════════');
+        error_log('CoinSub API: 📍 Endpoint: ' . $endpoint);
+        error_log('CoinSub API: 🔑 Merchant-ID header: ' . $merchant_id);
+        error_log('CoinSub API: ℹ️  No API key required for this endpoint');
+        error_log('CoinSub API: 📤 Request Method: GET');
+        error_log('CoinSub API: 📤 Request Headers: ' . json_encode(array(
+            'Content-Type' => 'application/json',
+            'Merchant-ID' => $merchant_id
+        )));
+        
+        $headers = array(
+            'Content-Type' => 'application/json',
+            'Merchant-ID' => $merchant_id
+            // No API-Key header needed!
+        );
+        
+        $response = wp_remote_get($endpoint, array('headers' => $headers, 'timeout' => 30));
+        
+        if (is_wp_error($response)) {
+            error_log('CoinSub API: ❌❌❌ WP_Error getting merchant info ❌❌❌');
+            error_log('CoinSub API: Error message: ' . $response->get_error_message());
+            error_log('CoinSub API: Error code: ' . $response->get_error_code());
+            return new WP_Error('api_error', $response->get_error_message());
+        }
+        
+        $response_code = wp_remote_retrieve_response_code($response);
+        $body = wp_remote_retrieve_body($response);
+        $data = json_decode($body, true);
+        
+        error_log('═══════════════════════════════════════════════════════════');
+        error_log('CoinSub API: 📥📥📥 MERCHANT INFO API RESPONSE 📥📥📥');
+        error_log('═══════════════════════════════════════════════════════════');
+        error_log('CoinSub API: 📊 Response Code: ' . $response_code);
+        error_log('CoinSub API: 📦 Response Body (raw): ' . $body);
+        error_log('CoinSub API: 📦 Response Body (pretty): ' . json_encode($data, JSON_PRETTY_PRINT));
+        error_log('CoinSub API: 🔑 Response Keys: ' . (is_array($data) ? implode(', ', array_keys($data)) : 'NOT AN ARRAY'));
+        
+        if ($response_code !== 200) {
+            $error_msg = isset($data['error']) ? $data['error'] : 'API request failed';
+            error_log('CoinSub API: ❌❌❌ ERROR RESPONSE ❌❌❌');
+            error_log('CoinSub API: Error message: ' . $error_msg);
+            error_log('═══════════════════════════════════════════════════════════');
+            return new WP_Error('api_error', $error_msg);
+        }
+        
+        error_log('CoinSub API: ✅✅✅ SUCCESS - Merchant info retrieved ✅✅✅');
+        error_log('CoinSub API: 📊 Is Submerchant: ' . (isset($data['is_submerchant']) ? ($data['is_submerchant'] ? 'YES' : 'NO') : 'UNKNOWN'));
+        error_log('CoinSub API: 📊 Parent Merchant ID: ' . (isset($data['parent_merchant_id']) ? $data['parent_merchant_id'] : 'N/A'));
+        error_log('═══════════════════════════════════════════════════════════');
+        
+        return $data;
+    }
+    
+    /**
+     * Get submerchant data (includes parent merchant ID) - DEPRECATED
+     * Use get_merchant_info() instead - it doesn't require API key
+     * Route: GET /v1/merchants/:merchant_id (submerchant routes registered under /v1/merchants)
+     */
+    public function get_submerchant($merchant_id) {
+        // Based on Go routes structure:
+        // merchantsGroup := r.Group("/v1/merchants")
+        // registerSubmerchantRoutes(merchantsGroup) with r.GET("/:merchant_id", ...)
+        // So the full path is: /v1/merchants/:merchant_id
+        // NOT /v1/merchants/submerchants/:merchant_id
+        $endpoint = rtrim($this->api_base_url, '/') . '/merchants/' . $merchant_id;
+        
+        error_log('═══════════════════════════════════════════════════════════');
+        error_log('CoinSub API: 🌐🌐🌐 SUBMERCHANT API CALL 🌐🌐🌐');
+        error_log('═══════════════════════════════════════════════════════════');
+        error_log('CoinSub API: 📍 Endpoint: ' . $endpoint);
+        error_log('CoinSub API: 🔑 Merchant-ID header: ' . $this->merchant_id);
+        error_log('CoinSub API: 🔑 API-Key header: ' . (strlen($this->api_key) > 0 ? substr($this->api_key, 0, 10) . '...' : 'EMPTY'));
+        error_log('CoinSub API: 📤 Request Method: GET');
+        error_log('CoinSub API: 📤 Request Headers: ' . json_encode(array(
+            'Content-Type' => 'application/json',
+            'Merchant-ID' => $this->merchant_id,
+            'API-Key' => (strlen($this->api_key) > 0 ? substr($this->api_key, 0, 10) . '...' : 'EMPTY')
+        )));
+        
+        $headers = array(
+            'Content-Type' => 'application/json',
+            'Merchant-ID' => $this->merchant_id,
+            'API-Key' => $this->api_key
+        );
+        
+        $response = wp_remote_get($endpoint, array('headers' => $headers, 'timeout' => 30));
+        
+        if (is_wp_error($response)) {
+            error_log('CoinSub API: ❌❌❌ WP_Error getting submerchant ❌❌❌');
+            error_log('CoinSub API: Error message: ' . $response->get_error_message());
+            error_log('CoinSub API: Error code: ' . $response->get_error_code());
+            return new WP_Error('api_error', $response->get_error_message());
+        }
+        
+        $response_code = wp_remote_retrieve_response_code($response);
+        $body = wp_remote_retrieve_body($response);
+        $data = json_decode($body, true);
+        
+        error_log('═══════════════════════════════════════════════════════════');
+        error_log('CoinSub API: 📥📥📥 SUBMERCHANT API RESPONSE 📥📥📥');
+        error_log('═══════════════════════════════════════════════════════════');
+        error_log('CoinSub API: 📊 Response Code: ' . $response_code);
+        error_log('CoinSub API: 📦 Response Body (raw): ' . $body);
+        error_log('CoinSub API: 📦 Response Body (pretty): ' . json_encode($data, JSON_PRETTY_PRINT));
+        error_log('CoinSub API: 🔑 Response Keys: ' . (is_array($data) ? implode(', ', array_keys($data)) : 'NOT AN ARRAY'));
+        
+        if ($response_code !== 200) {
+            $error_msg = isset($data['error']) ? $data['error'] : 'API request failed';
+            error_log('CoinSub API: ❌❌❌ ERROR RESPONSE ❌❌❌');
+            error_log('CoinSub API: Error message: ' . $error_msg);
+            error_log('═══════════════════════════════════════════════════════════');
+            return new WP_Error('api_error', $error_msg);
+        }
+        
+        error_log('CoinSub API: ✅✅✅ SUCCESS - Submerchant data retrieved ✅✅✅');
+        error_log('CoinSub API: 📊 Data structure: ' . json_encode(array_keys($data)));
+        error_log('═══════════════════════════════════════════════════════════');
+        
+        return $data;
+    }
+    
+    /**
+     * Get environment configs (whitelabel branding data)
+     * Note: This endpoint does not require authentication headers
+     * Endpoint: GET /v1/environment-variables/domain-logo
+     */
+    public function get_environment_configs() {
+        $endpoint = rtrim($this->api_base_url, '/') . '/environment-variables/domain-logo';
+        
+        error_log('═══════════════════════════════════════════════════════════');
+        error_log('CoinSub API: 🌐🌐🌐 ENVIRONMENT CONFIGS API CALL 🌐🌐🌐');
+        error_log('═══════════════════════════════════════════════════════════');
+        error_log('CoinSub API: 📍 Endpoint: ' . $endpoint);
+        error_log('CoinSub API: 📤 Request Method: GET');
+        error_log('CoinSub API: 📤 Request Headers: ' . json_encode(array('Content-Type' => 'application/json')));
+        error_log('CoinSub API: ℹ️  No authentication required for this endpoint');
+        
+        // No headers needed for this endpoint
+        $headers = array(
+            'Content-Type' => 'application/json'
+        );
+        
+        $response = wp_remote_get($endpoint, array('headers' => $headers, 'timeout' => 30));
+        
+        if (is_wp_error($response)) {
+            error_log('CoinSub API: ❌❌❌ WP_Error getting environment configs ❌❌❌');
+            error_log('CoinSub API: Error message: ' . $response->get_error_message());
+            error_log('CoinSub API: Error code: ' . $response->get_error_code());
+            error_log('═══════════════════════════════════════════════════════════');
+            return new WP_Error('api_error', $response->get_error_message());
+        }
+        
+        $response_code = wp_remote_retrieve_response_code($response);
+        $body = wp_remote_retrieve_body($response);
+        $data = json_decode($body, true);
+        
+        error_log('═══════════════════════════════════════════════════════════');
+        error_log('CoinSub API: 📥📥📥 ENVIRONMENT CONFIGS API RESPONSE 📥📥📥');
+        error_log('═══════════════════════════════════════════════════════════');
+        error_log('CoinSub API: 📊 Response Code: ' . $response_code);
+        error_log('CoinSub API: 📦 Response Body (raw, first 2000 chars): ' . substr($body, 0, 2000));
+        error_log('CoinSub API: 📦 Response Body (pretty, first 5000 chars): ' . substr(json_encode($data, JSON_PRETTY_PRINT), 0, 5000));
+        error_log('CoinSub API: 🔑 Response Keys: ' . (is_array($data) ? implode(', ', array_keys($data)) : 'NOT AN ARRAY'));
+        
+        if ($response_code !== 200) {
+            $error_msg = isset($data['error']) ? $data['error'] : 'API request failed';
+            error_log('CoinSub API: ❌❌❌ ERROR RESPONSE ❌❌❌');
+            error_log('CoinSub API: Error message: ' . $error_msg);
+            error_log('═══════════════════════════════════════════════════════════');
+            return new WP_Error('api_error', $error_msg);
+        }
+        
+        error_log('CoinSub API: ✅✅✅ SUCCESS - Environment configs retrieved ✅✅✅');
+        if (isset($data['environment_configs'])) {
+            error_log('CoinSub API: 📊 Found ' . count($data['environment_configs']) . ' environment configs');
+            foreach ($data['environment_configs'] as $index => $config) {
+                error_log('CoinSub API: 📋 Config #' . $index . ' - environment_id: ' . (isset($config['environment_id']) ? $config['environment_id'] : 'N/A'));
+            }
+        }
+        error_log('═══════════════════════════════════════════════════════════');
         
         return $data;
     }

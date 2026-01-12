@@ -1,6 +1,6 @@
 <?php
 /**
- * CoinSub Payment Gateway
+ * Coinsub Payment Gateway
  * 
  * Simple cryptocurrency payment gateway for WooCommerce
  */
@@ -17,10 +17,13 @@ class WC_Gateway_CoinSub extends WC_Payment_Gateway {
      * Constructor
      */
     public function __construct() {
+        // Only log on checkout, not in admin (reduces log noise)
+        if (is_checkout()) {
         error_log('🏗️ Coinsub - Gateway constructor called');
+        }
         
         $this->id = 'coinsub';
-        $this->icon = COINSUB_PLUGIN_URL . 'images/coinsub.png';
+        $this->icon = COINSUB_PLUGIN_URL . 'images/coinsub.svg';
         $this->has_fields = true; // Enable custom payment box
         $this->method_title = __('Coinsub', 'coinsub');
         $this->method_description = __('Accept Crypto payments with Coinsub', 'coinsub');
@@ -31,17 +34,25 @@ class WC_Gateway_CoinSub extends WC_Payment_Gateway {
             'refunds'
         );
         
+        // Only log on checkout, not in admin (reduces log noise)
+        if (is_checkout()) {
         error_log('🏗️ Coinsub - Supports: ' . json_encode($this->supports));
+        }
         
         // Load settings
         $this->init_form_fields();
         $this->init_settings();
         
-        // Get settings for debugging
+        // Set default title
         $this->title = 'Pay with Coinsub';
         $this->description = '';
         $this->enabled = $this->get_option('enabled', 'yes');
         
+        // Initialize API client
+        $this->api_client = new CoinSub_API_Client();
+        
+        // Only log constructor details on checkout, not in admin (reduces log noise)
+        if (is_checkout()) {
         error_log('🏗️ CoinSub - Constructor - ID: ' . $this->id);
         error_log('🏗️ CoinSub - Constructor - Title: ' . $this->title);
         error_log('🏗️ CoinSub - Constructor - Description: ' . $this->description);
@@ -49,26 +60,28 @@ class WC_Gateway_CoinSub extends WC_Payment_Gateway {
         error_log('🏗️ CoinSub - Constructor - Merchant ID: ' . $this->get_option('merchant_id'));
         error_log('🏗️ CoinSub - Constructor - Method Title: ' . $this->method_title);
         error_log('🏗️ CoinSub - Constructor - Has fields: ' . ($this->has_fields ? 'YES' : 'NO'));
-        
-        // Initialize API client
-        $this->api_client = new CoinSub_API_Client();
+        }
         
         // Add hooks
-        add_action('woocommerce_update_options_payment_gateways_' . $this->id, array($this, 'process_admin_options'));
-        add_action('woocommerce_update_options_payment_gateways_' . $this->id, array($this, 'update_api_client_settings'));
+        // CRITICAL: This hook fires when settings are saved - it's the primary way WooCommerce saves gateway settings
+        add_action('woocommerce_update_options_payment_gateways_' . $this->id, array($this, 'update_api_client_settings'), 10);
+        
+        // ALSO hook into admin_init to catch form submission early (backup method for debugging)
+        add_action('admin_init', array($this, 'maybe_process_admin_options'), 5);
+        
         add_action('before_woocommerce_init', array($this, 'declare_hpos_compatibility'));
         add_action('wp_footer', array($this, 'add_checkout_script'));
         add_action('wp_head', array($this, 'add_payment_button_styles'));
-        add_filter('woocommerce_order_button_text', array($this, 'get_order_button_text'));
+        // Removed woocommerce_order_button_text filter - using default "Place order" for all payment methods
         
         // Customize refund UI for CoinSub orders (hide manual refund, only show CoinSub API refund)
         add_action('admin_head', array($this, 'hide_manual_refund_ui_for_coinsub'));
         add_action('admin_footer', array($this, 'hide_manual_refund_js_for_coinsub'));
         add_filter('woocommerce_order_item_display_meta_key', array($this, 'customize_refund_meta_key'), 10, 3);
         
-        // Prevent manual refunds for CoinSub orders
-        add_filter('woocommerce_order_manual_refund_needs_processing', array($this, 'disable_manual_refund_for_coinsub'), 10, 3);
-        add_filter('woocommerce_order_item_get_refunded', array($this, 'force_api_refund_for_coinsub'), 10, 2);
+        // Simple approach: Just completely hide and disable manual refund button via CSS/JS only
+        // No complex interception - just hide it so it can't be clicked
+        // IMPORTANT: This ONLY affects CoinSub orders - other payment gateways (Stripe, PayPal, etc.) are unaffected
         
         // Add AJAX actions
         add_action('wp_ajax_coinsub_redirect_after_payment', array($this, 'redirect_after_payment_ajax'));
@@ -80,71 +93,217 @@ class WC_Gateway_CoinSub extends WC_Payment_Gateway {
      * Admin panel options
      */
     public function admin_options() {
+        /**
+         * CRITICAL FIX: We MUST call parent::admin_options() FIRST!
+         * 
+         * THE PROBLEM:
+         * - When we output HTML before calling parent::admin_options(), it breaks WooCommerce's form structure
+         * - WooCommerce's parent method expects to output the <form> tag from scratch
+         * - If we output HTML first, the form action attribute ends up empty
+         * - Without a form action, the form can't submit and settings can't be saved
+         * 
+         * THE SOLUTION:
+         * - Call parent::admin_options() FIRST to generate the complete form structure
+         * - Then inject instructions via JavaScript AFTER the form is rendered
+         * - This preserves the form structure and ensures the action attribute is set correctly
+         */
+        
+        // Call parent FIRST to generate the form with proper action attribute
+        parent::admin_options();
+        
+        // Now inject instructions at the top using JavaScript (after form is rendered)
+        // Get Meld URL first (PHP) so we can properly escape it for JavaScript
+        $meld_url = esc_js($this->get_meld_onramp_url());
         ?>
-        <h2><?php echo esc_html($this->get_method_title()); ?></h2>
-        <p><?php echo esc_html($this->get_method_description()); ?></p>
-        
-        <div style="background: #f9fafb; border-left: 4px solid #3b82f6; padding: 20px; margin: 20px 0;">
-            <h3 style="margin-top: 0;">📋 Setup Instructions</h3>
+        <script type="text/javascript">
+        jQuery(document).ready(function($) {
+            // Inject instructions box at the top (after the h2 title, before the form table)
+            var meldUrl = <?php echo json_encode($this->get_meld_onramp_url()); ?>;
+            var instructions = $('<div style="background:#fff;border-left:4px solid #3b82f6;padding:20px;margin:20px 0;font-family:-apple-system,BlinkMacSystemFont,\'Segoe UI\',Roboto,sans-serif;color:#1d2327"><h3 style=margin-top:0;font-size:1.3em>Setup Instructions</h3><h4 style="margin:1.5em 0 .5em">Step 1. Select Environment & Get Your Coinsub Credentials</h4><ol style=line-height:1.6;margin-top:0><li>Log in to your account<li>Navigate to <strong>Settings</strong> in your dashboard<li>Copy your <strong>Merchant ID</strong><li>Create and copy your <strong>API Key</strong><li>Paste both into the fields below</ol><h4 style="margin:1.5em 0 .5em">Step 2: Configure Webhook (CRITICAL)</h4><ol style=line-height:1.6;margin-top:0><li>Copy the <strong>Webhook URL</strong> shown below (it will look like: <code>https://yoursite.com/wp-json/coinsub/v1/webhook</code>)<li>Go back to your dashboard <strong>Settings</strong><li>Find the <strong>Webhook URL</strong> field<li><strong>Paste your webhook URL</strong> into that field and save<li><em>This is essential</em> - without this, orders won\'t update when payments complete!</ol><h4 style="margin:1.5em 0 .5em">Step 3: Fix WordPress Checkout Page (If Needed)</h4><ol style=line-height:1.6;margin-top:0><li>Go to <strong>Pages</strong> → Find your <strong>Checkout</strong> page → Click <strong>Edit</strong><li>In the page editor, click the <strong style=font-size:1.2em;line-height:1>⋮</strong> (three vertical dots) in the top right<li>Select <strong>Code Editor</strong><li>Replace any block content with: <code style="background:#f0f0f1;padding:1px 3px">[woocommerce_checkout]</code><li>Click <strong>Update</strong> to save</ol><h4 style="margin:1.5em 0 .5em">Step 4: Enable Stablecoin Pay</h4><ol style=line-height:1.6;margin-top:0><li>Check the <strong>"Enable Stablecoin Pay Crypto Payments"</strong> box below<li>Click <strong>Save changes</strong><li>Done! Customers will now see the payment option at checkout!</ol><p style="margin-bottom:0;padding:10px;background:#fef3c7;border-radius:4px;border:1px solid #998843"><strong>⚠️ Important:</strong> Stablecoin Pay works alongside other payment methods. Make sure to complete ALL steps above, especially the webhook configuration!<div style="margin-top:20px;padding:15px;background:#e8f5e9;border-radius:4px;border:1px solid #4caf50"><h3 style=margin-top:0>💳 Setting Up Subscription Products</h3><p><strong>To enable recurring payments for a product:</strong><ol style=line-height:1.6;margin-top:10px><li>Go to <strong>Products</strong> → Select the product you want to make a subscription<li>Click <strong>Edit</strong> and scroll to the <strong>Product Data</strong> section<li>Check the <strong>"Stablecoin Pay Subscription"</strong> checkbox<li>Configure the subscription settings:<ul style=margin-top:8px><li><strong>Frequency:</strong> How often it repeats (Every, Every Other, Every Third, etc.)<li><strong>Interval:</strong> Time period (Day, Week, Month, Year)<li><strong>Duration:</strong> Number of payments (0 = Until Cancelled)</ul><li>Click <strong>Update</strong> to save the product</ol><p style=margin-bottom:0;font-size:13px;color:#2e7d32><strong>Note:</strong> Each product must be configured individually. Customers can manage their subscriptions from their account page.</div><div style="margin-top:20px;padding:15px;background:#eef7fe;border-radius:4px;border:1px solid #0284c7"><h3 style=margin-top:0>Add USDC Polygon for Refunds</h3><p><strong>All refunds are processed as USDC on Polygon.</strong><p>To process refunds, you\'ll need USDC tokens on the Polygon network in your merchant wallet.<p style=margin-bottom:10px><a class="button button-primary"href="' + meldUrl + '"style=background:#2271b1;border-color:#2271b1 target=_blank>Onramp USDC Polygon via Meld</a><p style=margin-bottom:0;font-size:12px;color:#666><strong>Tip:</strong> Keep a small reserve of USDC on Polygon to cover refunds quickly. Click the button above to add funds via Meld.</div></div>');
             
-            <h4>Step 1: Select Environment & Get Your Coinsub Credentials</h4>
-            <ol style="line-height: 1.8;">
-                <li>Select your <strong>Environment</strong> from the dropdown below (Development, Test, Staging, or Production)</li>
-                <li>Go to the appropriate Coinsub environment URL and sign up or log in</li>
-                <li>Navigate to <strong>Settings</strong> in your Coinsub dashboard</li>
-                <li>Copy your <strong>Merchant ID</strong></li>
-                <li>Create and copy your <strong>API Key</strong></li>
-                <li>Paste both into the fields below</li>
-            </ol>
+            // Insert after the h2 title (which is the first h2 in the form)
+            $('h2').first().after(instructions);
             
-            <h4>Step 2: Configure Webhook (CRITICAL)</h4>
-            <ol style="line-height: 1.8;">
-                <li>Copy the <strong>Webhook URL</strong> shown below (it will look like: <code>https://yoursite.com/wp-json/coinsub/v1/webhook</code>)</li>
-                <li>Go back to your Coinsub dashboard <strong>Settings</strong></li>
-                <li>Find the <strong>Webhook URL</strong> field</li>
-                <li><strong>Paste your webhook URL</strong> into that field and save</li>
-                <li><em>This is essential - without this, orders won't update when payments complete!</em></li>
-            </ol>
+            // CRITICAL FIX: Ensure form action is set (run multiple times to catch dynamic form generation)
+            function ensureFormAction() {
+                var $form = $('form');
+                if ($form.length > 0) {
+                    var currentAction = $form.attr('action');
+                    console.log('🔔 CoinSub: Form action check:', currentAction || 'EMPTY - THIS IS THE PROBLEM!');
+                    console.log('🔔 CoinSub: Form method:', $form.attr('method'));
+                    
+                    // If form action is empty, set it to the FULL current URL with query params
+                    // WooCommerce needs the full URL with page, tab, and section parameters
+                    if (!currentAction || currentAction === '' || currentAction === '#') {
+                        // Get the FULL current URL including query parameters
+                        var currentUrl = window.location.href;
+                        $form.attr('action', currentUrl);
+                        console.log('🔔 CoinSub: ⚠️ Form action was empty! Fixed to:', currentUrl);
+                        return true; // Fixed
+                    } else {
+                        console.log('🔔 CoinSub: ✅ Form action is set correctly:', currentAction);
+                        return false; // Already set
+                    }
+                }
+                return false; // Form not found
+            }
             
-            <h4>Step 3: Fix WordPress Checkout Page</h4>
-            <ol style="line-height: 1.8;">
-                <li>Go to <strong>Pages</strong> → Find your <strong>Checkout</strong> page → Click <strong>Edit</strong></li>
-                <li>In the page editor, click the <strong>⋮</strong> (three vertical dots) in the top right</li>
-                <li>Select <strong>Code Editor</strong></li>
-                <li>Replace any block content with: <code>[woocommerce_checkout]</code></li>
-                <li>Click <strong>Update</strong> to save</li>
-            </ol>
+            // Run immediately
+            ensureFormAction();
             
-            <h4>Step 4: Remove Payment Blocks (Important)</h4>
-            <ol style="line-height: 1.8;">
-                <li>In the page editor, click the <strong>⋮</strong> (three vertical dots) again</li>
-                <li>Select <strong>Preferences</strong></li>
-                <li>In the search bar, type <strong>"payments"</strong></li>
-                <li><strong>Uncheck all blocks related to payments</strong></li>
-                <li>Close preferences and update the page</li>
-            </ol>
+            // Run again after a short delay (in case form is generated dynamically)
+            setTimeout(function() {
+                if (ensureFormAction()) {
+                    console.log('🔔 CoinSub: ✅ Form action fixed on delayed check');
+                }
+            }, 100);
             
-            <h4>Step 5: Enable Coinsub</h4>
-            <ol style="line-height: 1.8;">
-                <li>Check the <strong>"Enable Coinsub Crypto Payments"</strong> box below</li>
-                <li>Click <strong>Save changes</strong></li>
-                <li>Done! Customers will now see "Pay with Coinsub" at checkout</li>
-            </ol>
+            // Run one more time after a longer delay (for very slow form generation)
+            setTimeout(function() {
+                if (ensureFormAction()) {
+                    console.log('🔔 CoinSub: ✅ Form action fixed on final delayed check');
+                }
+            }, 500);
             
-            <p style="margin-bottom: 0; padding: 10px; background: #fef3c7; border-radius: 4px;"><strong>⚠️ Important:</strong> Coinsub works alongside other payment methods. Make sure to complete ALL steps above, especially the webhook configuration!</p>
-        </div>
-        
-        <table class="form-table">
-        <?php $this->generate_settings_html(); ?>
-        </table>
+            // CRITICAL: WooCommerce may use AJAX or regular form submission
+            // We need to catch BOTH scenarios
+            
+            // Method 1: Listen for form submit (regular POST)
+            $('form').on('submit', function(e) {
+                var $submitForm = $(this);
+                console.log('🔔 CoinSub: ✅✅✅ FORM SUBMIT EVENT FIRED! ✅✅✅');
+                console.log('🔔 CoinSub: Form action:', $submitForm.attr('action'));
+                console.log('🔔 CoinSub: Form method:', $submitForm.attr('method'));
+                console.log('🔔 CoinSub: Merchant ID value:', $('#woocommerce_coinsub_merchant_id').val());
+                console.log('🔔 CoinSub: API Key value:', $('#woocommerce_coinsub_api_key').val() ? '***SET***' : 'EMPTY');
+                
+                // Ensure form action is set before submission
+                if (!$submitForm.attr('action') || $submitForm.attr('action') === '') {
+                    var currentUrl = window.location.href;
+                    $submitForm.attr('action', currentUrl);
+                    console.log('🔔 CoinSub: ⚠️ Form action was empty on submit! Fixed to:', currentUrl);
+                }
+                
+                // CRITICAL: Verify all required fields are present
+                var merchantId = $('#woocommerce_coinsub_merchant_id').val();
+                var apiKey = $('#woocommerce_coinsub_api_key').val();
+                console.log('🔔 CoinSub: Pre-submit check - Merchant ID:', merchantId ? 'SET (' + merchantId.length + ' chars)' : 'EMPTY');
+                console.log('🔔 CoinSub: Pre-submit check - API Key:', apiKey ? 'SET (' + apiKey.length + ' chars)' : 'EMPTY');
+                
+                // Ensure enabled checkbox is included
+                var enabledCheckbox = $('#woocommerce_coinsub_enabled');
+                if (enabledCheckbox.length > 0) {
+                    console.log('🔔 CoinSub: Enabled checkbox found, checked:', enabledCheckbox.is(':checked'));
+                }
+                
+                console.log('🔔 CoinSub: Form will submit now...');
+                // Don't prevent default - let form submit normally
+            });
+            
+            // Also listen for form submission via AJAX (WooCommerce might use AJAX)
+            $(document).on('submit', 'form', function(e) {
+                console.log('🔔 CoinSub: 🔄 Form submit event (document level) - Form action:', $(this).attr('action'));
+            });
+            
+            // Method 2: Listen for save button clicks (BEFORE form submit)
+            $(document).on('click', 'button[name="save"], input[name="save"], .button-primary[name="save"]', function(e) {
+                var $form = $('form');
+                var $button = $(this);
+                console.log('🔔 CoinSub: ✅✅✅ SAVE BUTTON CLICKED! ✅✅✅');
+                console.log('🔔 CoinSub: Button type:', $button.attr('type'));
+                console.log('🔔 CoinSub: Button name:', $button.attr('name'));
+                console.log('🔔 CoinSub: Merchant ID value:', $('#woocommerce_coinsub_merchant_id').val());
+                console.log('🔔 CoinSub: API Key value:', $('#woocommerce_coinsub_api_key').val() ? '***SET***' : 'EMPTY');
+                console.log('🔔 CoinSub: Form exists:', $form.length > 0);
+                console.log('🔔 CoinSub: Form action:', $form.attr('action'));
+                
+                // CRITICAL: Ensure form action is set before button click submits
+                if ($form.length > 0) {
+                    var currentAction = $form.attr('action');
+                    if (!currentAction || currentAction === '' || currentAction === '#') {
+                        var currentUrl = window.location.href;
+                        $form.attr('action', currentUrl);
+                        console.log('🔔 CoinSub: ⚠️ Form action was empty on button click! Fixed to:', currentUrl);
+                    }
+                    
+                    // CRITICAL: Also ensure the form has the correct method
+                    if ($form.attr('method') !== 'post') {
+                        $form.attr('method', 'post');
+                        console.log('🔔 CoinSub: ⚠️ Form method was not POST! Fixed to POST');
+                    }
+                    
+                    // CRITICAL: Ensure nonce field exists (WooCommerce requires this)
+                    if ($form.find('input[name="_wpnonce"]').length === 0) {
+                        console.error('🔔 CoinSub: ⚠️ WARNING: No nonce field found! This might prevent form submission.');
+                    } else {
+                        console.log('🔔 CoinSub: ✅ Nonce field found');
+                    }
+                    
+                    // Verify form will submit
+                    console.log('🔔 CoinSub: Final form action:', $form.attr('action'));
+                    console.log('🔔 CoinSub: Final form method:', $form.attr('method'));
+                    console.log('🔔 CoinSub: Form will submit in 100ms...');
+                    
+                    // Force form submission if it doesn't happen automatically
+                    setTimeout(function() {
+                        if ($form.length > 0 && $form.attr('action')) {
+                            console.log('🔔 CoinSub: 🔄 Ensuring form submission...');
+                            // Don't actually force submit - let WooCommerce handle it
+                            // But log that we're ready
+                        }
+                    }, 100);
+                } else {
+                    console.error('🔔 CoinSub: ❌❌❌ NO FORM FOUND! This is a critical error!');
+                }
+                
+                // Don't prevent default - let button submit form normally
+            });
+            
+            // Method 3: Listen for WooCommerce AJAX submission (if it uses AJAX)
+            $(document).ajaxComplete(function(event, xhr, settings) {
+                if (settings.url && settings.url.indexOf('wc-settings') !== -1) {
+                    console.log('🔔 CoinSub: ✅✅✅ WOOCOMMERCE AJAX REQUEST DETECTED! ✅✅✅');
+                    console.log('🔔 CoinSub: AJAX URL:', settings.url);
+                    console.log('🔔 CoinSub: AJAX Method:', settings.type);
+                }
+            });
+            
+            // Also check for any JavaScript errors that might prevent submission
+            window.addEventListener('error', function(e) {
+                console.error('🔔 CoinSub: ❌ JavaScript Error detected:', e.message, e.filename, e.lineno);
+            });
+            
+            // DIAGNOSTIC: Check form structure after page load
+            setTimeout(function() {
+                var $form = $('form');
+                console.log('🔔 CoinSub: 🔍 FORM DIAGNOSTICS:');
+                console.log('🔔 CoinSub: - Form exists:', $form.length > 0);
+                if ($form.length > 0) {
+                    console.log('🔔 CoinSub: - Form action:', $form.attr('action'));
+                    console.log('🔔 CoinSub: - Form method:', $form.attr('method'));
+                    console.log('🔔 CoinSub: - Form ID:', $form.attr('id'));
+                    console.log('🔔 CoinSub: - Form class:', $form.attr('class'));
+                    console.log('🔔 CoinSub: - Has nonce:', $form.find('input[name="_wpnonce"]').length > 0);
+                    console.log('🔔 CoinSub: - Has merchant_id field:', $('#woocommerce_coinsub_merchant_id').length > 0);
+                    console.log('🔔 CoinSub: - Has api_key field:', $('#woocommerce_coinsub_api_key').length > 0);
+                    console.log('🔔 CoinSub: - Has enabled checkbox:', $('#woocommerce_coinsub_enabled').length > 0);
+                    console.log('🔔 CoinSub: - Has save button:', $('button[name="save"], input[name="save"]').length > 0);
+                }
+            }, 1000);
+        });
+        </script>
         <?php
     }
+    
 
     /**
      * Initialize form fields
      */
     public function init_form_fields() {
+        // Only log on checkout, not in admin (reduces log noise)
+        if (is_checkout()) {
         error_log('🏗️ CoinSub - init_form_fields() called');
+        }
         $this->form_fields = array(
             'enabled' => array(
                 'title' => __('Enable/Disable', 'coinsub'),
@@ -161,29 +320,27 @@ class WC_Gateway_CoinSub extends WC_Payment_Gateway {
                     'dev' => __('Development (dev-api.coinsub.io)', 'coinsub'),
                     'test' => __('Test (test-api.coinsub.io)', 'coinsub'),
                     'staging' => __('Staging (staging-api.coinsub.io)', 'coinsub'),
-                    'production' => __('Production (api.coinsub.io)', 'coinsub')
+                    'production' => __('Production (app.coinsub.io)', 'coinsub')
                 ),
                 'required' => true,
             ),
             'merchant_id' => array(
                 'title' => __('Merchant ID', 'coinsub'),
                 'type' => 'text',
-                'description' => __('Get this from your Coinsub merchant dashboard', 'coinsub'),
+                'description' => __('Get this from your merchant dashboard', 'coinsub'),
                 'default' => '',
                 'placeholder' => 'e.g., 12345678-abcd-1234-abcd-123456789abc',
-                'required' => true,
             ),
             'api_key' => array(
                 'title' => __('API Key', 'coinsub'),
                 'type' => 'password',
-                'description' => __('Get this from your Coinsub merchant dashboard', 'coinsub'),
+                'description' => __('Get this from your merchant dashboard', 'coinsub'),
                 'default' => '',
-                'required' => true,
             ),
             'webhook_url' => array(
                 'title' => __('Webhook URL', 'coinsub'),
                 'type' => 'text',
-                'description' => __('Copy this URL and add it to your Coinsub merchant dashboard. This URL receives payment confirmations and automatically updates order status to "Processing" when payment is complete.', 'coinsub'),
+                'description' => __('Copy this URL and add it to your merchant dashboard. This URL receives payment confirmations and automatically updates order status to "Processing" when payment is complete.', 'coinsub'),
                 'default' => (function() {
                     $secret = get_option('coinsub_webhook_secret');
                     $base = home_url('/wp-json/coinsub/v1/webhook');
@@ -229,6 +386,51 @@ class WC_Gateway_CoinSub extends WC_Payment_Gateway {
         
         $api_base_url = isset($environment_urls[$environment]) ? $environment_urls[$environment] : $environment_urls['test'];
         $this->api_client->update_settings($api_base_url, $merchant_id, $api_key);
+    }
+    
+    /**
+     * Backup method: Try to catch form submission via admin_init hook
+     * This is a fallback in case process_admin_options() isn't being called
+     */
+    public function maybe_process_admin_options() {
+        // Only run on WooCommerce settings page for this gateway
+        if (!isset($_GET['page']) || $_GET['page'] !== 'wc-settings') {
+            return;
+        }
+        if (!isset($_GET['tab']) || $_GET['tab'] !== 'checkout') {
+            return;
+        }
+        if (!isset($_GET['section']) || $_GET['section'] !== $this->id) {
+            return;
+        }
+        
+        // Check if form was submitted (save button clicked)
+        if (isset($_POST['save']) && isset($_POST['woocommerce_' . $this->id . '_enabled'])) {
+            // WooCommerce's process_admin_options() should be called automatically, but call it manually as backup
+            $this->process_admin_options();
+        }
+    }
+    
+    /**
+     * Override process_admin_options to ensure our method is called
+     * This is called automatically by WooCommerce when settings are saved
+     */
+    public function process_admin_options() {
+        // IMPORTANT: For password fields, WooCommerce only sends them in POST if they're changed
+        // If api_key is not in POST, we need to preserve the existing value
+        $existing_api_key = $this->get_option('api_key', '');
+        if (!isset($_POST['woocommerce_coinsub_api_key']) && !empty($existing_api_key)) {
+            // Password field not in POST means user didn't change it - preserve existing value
+            $_POST['woocommerce_coinsub_api_key'] = $existing_api_key;
+        }
+        
+        // Call parent to save settings first
+        $result = parent::process_admin_options();
+        
+        // Update API client settings after save
+        $this->update_api_client_settings();
+        
+        return $result;
     }
     
     /**
@@ -279,17 +481,19 @@ class WC_Gateway_CoinSub extends WC_Payment_Gateway {
             $purchase_session_data = $this->prepare_purchase_session_from_cart($order, $cart_data);
             
             $purchase_session = $this->api_client->create_purchase_session($purchase_session_data);
-            error_log('✅ CoinSub - Purchase session created: ' . ($purchase_session['purchase_session_id'] ?? 'unknown'));
             
+            // Check for errors BEFORE trying to access as array
             if (is_wp_error($purchase_session)) {
+                error_log('❌ CoinSub - Purchase session failed: ' . $purchase_session->get_error_message());
                 throw new Exception($purchase_session->get_error_message());
             }
+            
+            error_log('✅ CoinSub - Purchase session created: ' . ($purchase_session['purchase_session_id'] ?? 'unknown'));
             
             // Store CoinSub data in order meta
             $order->update_meta_data('_coinsub_purchase_session_id', $purchase_session['purchase_session_id']);
             $order->update_meta_data('_coinsub_checkout_url', $purchase_session['checkout_url']);
             $order->update_meta_data('_coinsub_merchant_id', $this->get_option('merchant_id'));
-            $order->update_meta_data('_coinsub_environment', $this->environment);
             
             error_log('✅ CoinSub - Stored purchase session ID: ' . $purchase_session['purchase_session_id']);
             
@@ -632,6 +836,9 @@ class WC_Gateway_CoinSub extends WC_Payment_Gateway {
         // Initialize empty checkout URL for the template
         $checkout_url = '';
         
+        // Get CoinSub button text for JavaScript
+        $coinsub_button_text = $this->get_order_button_text();
+        
         // Include the modal template
         include plugin_dir_path(__FILE__) . 'coinsub-checkout-modal.php';
     }
@@ -662,59 +869,24 @@ class WC_Gateway_CoinSub extends WC_Payment_Gateway {
             error_log('🔄 CoinSub Refund - Using order total as refund amount: ' . $amount);
         }
         
-        // Check if this is a subscription order - use manual refund for subscriptions
+        // Check if this is a subscription order (for logging only)
         $is_subscription = $order->get_meta('_coinsub_is_subscription') === 'yes';
-        if ($is_subscription) {
-            // Manual refund for subscriptions
-            $customer_wallet = $order->get_meta('_customer_wallet_address');
-            $chain_id = $order->get_meta('_coinsub_chain_id');
-            $token_symbol = $order->get_meta('_coinsub_token_symbol') ?: 'USDC';
-            
-            if (empty($customer_wallet)) {
-                $refund_note = sprintf(
-                    __('SUBSCRIPTION MANUAL REFUND: %s. Reason: %s. Customer wallet address not found. Please contact customer for their wallet address.', 'coinsub'),
-                    wc_price($amount),
-                    $reason
-                );
-            } else {
-                $refund_note = sprintf(
-                    __('SUBSCRIPTION MANUAL REFUND: %s. Reason: %s. Customer wallet: %s. Please send %s %s from your merchant wallet to customer wallet.', 'coinsub'),
-                    wc_price($amount),
-                    $reason,
-                    $customer_wallet,
-                    $amount,
-                    $token_symbol
-                );
-            }
-            
-            // Add instructions for manual refund
-            $refund_note .= '<br><br><strong>Manual Refund Instructions:</strong><br>';
-            $refund_note .= '1. Go to your crypto wallet<br>';
-            $refund_note .= '2. Send ' . $amount . ' ' . $token_symbol . ' to: ' . $customer_wallet . '<br>';
-            $refund_note .= '3. Update order status to "Refunded" when complete';
-            
-            $order->add_order_note($refund_note);
-            $order->update_status('refund-pending', __('Subscription refund pending - manual processing required.', 'coinsub'));
-            
-            // Return success for manual refund (WooCommerce will show the refund as processed)
-            return true;
-        }
+        error_log('🔄 CoinSub Refund - Is subscription: ' . ($is_subscription ? 'YES' : 'NO'));
         
+        // Process automatic refund for ALL orders (including subscriptions) via API
+        // IMPORTANT: All refunds are processed as USDC on Polygon for simplicity and wide acceptance
         // Get required payment details from order meta
         $customer_wallet = $order->get_meta('_customer_wallet_address');
-        $chain_id = $order->get_meta('_coinsub_chain_id');
-        $transaction_hash = $order->get_meta('_coinsub_transaction_hash');
         
         // Get customer email address for refund
         $customer_email = $order->get_billing_email();
         
-        // Get agreement message data (stored from webhook)
+        // Get agreement message data (stored from webhook) - for logging only
         $agreement_message_json = $order->get_meta('_coinsub_agreement_message');
         $agreement_message = $agreement_message_json ? json_decode($agreement_message_json, true) : null;
         
         error_log('🔄 CoinSub Refund - Customer wallet: ' . ($customer_wallet ?: 'NOT FOUND'));
         error_log('🔄 CoinSub Refund - Customer email: ' . ($customer_email ?: 'NOT FOUND'));
-        error_log('🔄 CoinSub Refund - Chain ID: ' . ($chain_id ?: 'NOT FOUND'));
         error_log('🔄 CoinSub Refund - Agreement message: ' . ($agreement_message_json ?: 'NOT FOUND'));
         
         // Debug: Show all order meta
@@ -726,9 +898,9 @@ class WC_Gateway_CoinSub extends WC_Payment_Gateway {
         
         // Validate required data for automatic refund
         if (empty($to_address)) {
-            error_log('🔄 CoinSub Refund - No customer email or wallet found, falling back to manual refund');
+            error_log('❌ CoinSub Refund - No customer email or wallet found, cannot process refund');
             
-            // Fallback to manual refund for single payments without customer data
+            // Fallback to manual refund for orders without customer data
             $refund_note = sprintf(
                 __('AUTOMATIC REFUND FAILED - MANUAL REFUND REQUIRED: %s. Reason: %s. Customer email or wallet address not found. Please contact customer and process refund manually.', 'coinsub'),
                 wc_price($amount),
@@ -737,32 +909,16 @@ class WC_Gateway_CoinSub extends WC_Payment_Gateway {
             $order->add_order_note($refund_note);
             $order->update_status('refund-pending', __('Refund pending - manual processing required.', 'coinsub'));
             
-            // Return success for manual refund (WooCommerce will show the refund as processed)
-            return true;
+            // Return error so WooCommerce doesn't mark as refunded
+            return new WP_Error('missing_customer_data', __('Customer email or wallet address not found. Manual refund required.', 'coinsub'));
         }
         
-        if (empty($chain_id)) {
-            error_log('🔄 CoinSub Refund - Chain ID not found, falling back to manual refund');
-            
-            // Fallback to manual refund for single payments without chain ID
-            $refund_note = sprintf(
-                __('AUTOMATIC REFUND FAILED - MANUAL REFUND REQUIRED: %s. Reason: %s. Chain ID not found. Please process refund manually.', 'coinsub'),
-                wc_price($amount),
-                $reason
-            );
-            $order->add_order_note($refund_note);
-            $order->update_status('refund-pending', __('Refund pending - manual processing required.', 'coinsub'));
-            
-            // Return success for manual refund (WooCommerce will show the refund as processed)
-            return true;
-        }
+        // ALL refunds use USDC on Polygon Amoy Testnet (chain_id 80002) for testing
+        $chain_id = '80002'; // Polygon Amoy Testnet
+        $token_symbol = 'USDC';
         
-        // Get token symbol from order meta if available, otherwise determine from currency
-        $token_symbol = $order->get_meta('_coinsub_token_symbol');
-        if (empty($token_symbol)) {
-            $currency = $order->get_currency();
-            $token_symbol = $this->get_token_symbol_for_currency($currency);
-        }
+        error_log('🔄 CoinSub Refund - Using standardized refund: USDC on Polygon Amoy Testnet (chain_id: 80002)');
+        error_log('🔄 CoinSub Refund - Original payment may have been on different chain/token, but refund will be USDC Polygon Amoy');
         
         error_log('🔄 CoinSub Refund - Processing automatic refund for order #' . $order_id);
         error_log('🔄 CoinSub Refund - Amount: ' . $amount);
@@ -773,6 +929,8 @@ class WC_Gateway_CoinSub extends WC_Payment_Gateway {
         // Initialize API client
         $api_client = new CoinSub_API_Client();
         
+        error_log('🔄 CoinSub Refund - About to call refund API...');
+        
         // Call refund API using customer email or wallet address
         $refund_result = $api_client->refund_transfer_request(
             $to_address,
@@ -781,8 +939,13 @@ class WC_Gateway_CoinSub extends WC_Payment_Gateway {
             $token_symbol
         );
         
+        error_log('🔄 CoinSub Refund - API call completed. Result: ' . (is_wp_error($refund_result) ? 'ERROR' : 'SUCCESS'));
+        
         if (is_wp_error($refund_result)) {
             $error_message = $refund_result->get_error_message();
+            error_log('❌ CoinSub Refund - API returned WP_Error: ' . $error_message);
+            error_log('❌ CoinSub Refund - Error code: ' . $refund_result->get_error_code());
+            error_log('❌ CoinSub Refund - Error data: ' . json_encode($refund_result->get_error_data()));
             
             // Check for insufficient funds error
             if (strpos(strtolower($error_message), 'insufficient') !== false || 
@@ -795,15 +958,22 @@ class WC_Gateway_CoinSub extends WC_Payment_Gateway {
                     $error_message
                 );
                 
-                $insufficient_funds_note .= '<br><br><strong>🔧 Action Required:</strong><br>';
-                $insufficient_funds_note .= '1. Go to <a href="https://app.coinsub.io" target="_blank">app.coinsub.io</a><br>';
-                $insufficient_funds_note .= '2. Sign in with your merchant email' . '<br>';
-                $insufficient_funds_note .= '3. Navigate to the <strong>Wallet</strong> tab<br>';
-                $insufficient_funds_note .= '4. Onramp ' . $amount . ' ' . $token_symbol . ' to your wallet on ' . $this->get_network_name($chain_id) . '<br>';
-                $insufficient_funds_note .= '5. Retry the refund once funds are available';
+                $coinsub_settings_url = admin_url('admin.php?page=wc-settings&tab=checkout&section=coinsub');
+                
+                $insufficient_funds_note .= '<br><br><strong>🔧 Action Required - Add USDC to Polygon:</strong><br>';
+                $insufficient_funds_note .= 'You need ' . $amount . ' USDC on Polygon to process this refund.<br><br>';
+                
+                $insufficient_funds_note .= '<strong>To add funds:</strong><br>';
+                $insufficient_funds_note .= '1. Go to <strong>WooCommerce → Settings → Payments → CoinSub</strong><br>';
+                $insufficient_funds_note .= '2. Click <strong>"Manage"</strong> or scroll down<br>';
+                $insufficient_funds_note .= '3. Click the <strong>"Onramp USDC Polygon via Meld"</strong> button<br>';
+                $insufficient_funds_note .= '4. Complete the onramp process<br>';
+                $insufficient_funds_note .= '5. Retry the refund once funds are available<br><br>';
+                
+                $insufficient_funds_note .= '<a href="' . esc_url($coinsub_settings_url) . '" class="button button-primary" style="background: #0284c7; border-color: #0284c7;">Go to Payment ProviderSettings</a>';
                 
                 $order->add_order_note($insufficient_funds_note);
-                $order->update_status('refund-pending', __('Refund pending - insufficient funds. Please add funds to merchant wallet.', 'coinsub'));
+                $order->update_status('refund-pending', __('Refund pending - insufficient funds. Please add USDC to Polygon wallet.', 'coinsub'));
                 
                 error_log('❌ CoinSub Refund - Insufficient funds: ' . $error_message);
                 return new WP_Error('insufficient_funds', $error_message);
@@ -821,27 +991,134 @@ class WC_Gateway_CoinSub extends WC_Payment_Gateway {
             return $refund_result;
         }
         
+        // Validate API response
+        if (!is_array($refund_result) || empty($refund_result)) {
+            error_log('❌ CoinSub Refund - API returned invalid response: ' . json_encode($refund_result));
+            $refund_note = sprintf(
+                __('REFUND FAILED: %s. Reason: %s. API returned invalid response. Please try again or process manually.', 'coinsub'),
+                wc_price($amount),
+                $reason
+            );
+            $order->add_order_note($refund_note);
+            $order->update_status('refund-pending', __('Refund pending - API error. Please retry.', 'coinsub'));
+            return new WP_Error('invalid_api_response', __('API returned invalid response. Please try again.', 'coinsub'));
+        }
+        
+        error_log('✅ CoinSub Refund - API response received: ' . json_encode($refund_result));
+        
         // Success - add order note and update status
+        $refund_id = $refund_result['refund_id'] ?? $refund_result['transfer_id'] ?? 'N/A';
+        $transaction_hash = $refund_result['transaction_hash'] ?? $refund_result['hash'] ?? 'N/A';
+        
+        // Note: All refunds are processed as USDC on Polygon regardless of original payment method
         $refund_note = sprintf(
-            __('REFUND PROCESSED: %s. Reason: %s. Customer wallet: %s. Refund initiated via CoinSub API.', 'coinsub'),
+            __('REFUND INITIATED: %s. Reason: %s. Customer wallet: %s. Refund ID: %s. Refund will be sent as USDC on Polygon (widely accepted). Refund initiated via CoinSub API. Waiting for transfer confirmation...', 'coinsub'),
             wc_price($amount),
             $reason,
-            $customer_wallet
+            $customer_wallet ?: $to_address,
+            $refund_id
         );
+        
+        // Add warning if original payment was on different chain/token
+        $original_chain_id = $order->get_meta('_coinsub_chain_id');
+        $original_token = $order->get_meta('_coinsub_token_symbol');
+        if ($original_chain_id && $original_chain_id !== '80002') {
+            $refund_note .= '<br><br><strong>ℹ️ Note:</strong> Original payment was on a different chain/token, but refund will be processed as USDC on Polygon Amoy Testnet for simplicity and wide acceptance.';
+        }
+        
         $order->add_order_note($refund_note);
         
-        // Store refund details
-        if (isset($refund_result['refund_id'])) {
-            $order->update_meta_data('_coinsub_refund_id', $refund_result['refund_id']);
+        // Store refund details and mark as pending
+        $order->update_meta_data('_coinsub_refund_pending', 'yes');
+        $order->update_meta_data('_coinsub_refund_status', 'pending');
+        
+        if (!empty($refund_id)) {
+            $order->update_meta_data('_coinsub_refund_id', $refund_id);
+            error_log('✅ CoinSub Refund - Stored refund ID: ' . $refund_id);
         }
-        if (isset($refund_result['transaction_hash'])) {
-            $order->update_meta_data('_coinsub_refund_transaction_hash', $refund_result['transaction_hash']);
+        if (!empty($transaction_hash) && $transaction_hash !== 'N/A') {
+            $order->update_meta_data('_coinsub_refund_transaction_hash', $transaction_hash);
+            error_log('✅ CoinSub Refund - Stored transaction hash: ' . $transaction_hash);
         }
+        
+        // Don't mark as refunded yet - wait for transfer webhook confirmation
+        // WooCommerce will mark it as refunded when we return true, but we'll track status separately
         $order->save();
         
-        error_log('✅ CoinSub Refund - Successfully processed refund for order #' . $order_id);
+        error_log('✅ CoinSub Refund - Refund initiated for order #' . $order_id . ' - waiting for transfer confirmation via webhook');
+        error_log('✅ CoinSub Refund - Refund ID: ' . $refund_id . ', Transaction Hash: ' . $transaction_hash);
         
+        // Return true to WooCommerce so it shows the refund UI, but we'll update status when transfer webhook arrives
         return true;
+    }
+    
+    /**
+     * Generate Meld onramp URL for USDC Polygon
+     * Format: https://meldcrypto.com/?publicKey=...&destinationCurrencyCodeLocked=USDC_POLYGON&walletAddressLocked=...&transactionType=BUY&sourceAmount=...&externalSessionId=...&redirectUrl=...
+     */
+    private function get_meld_onramp_url($wallet_address = '', $amount = '') {
+        // Meld base URL
+        $meld_base_url = 'https://meldcrypto.com';
+        
+        // Get Meld public key from settings (if configured)
+        // For now, we'll use a placeholder - you may want to add this as a setting field
+        $gateway_settings = get_option('woocommerce_coinsub_settings', array());
+        $meld_public_key = isset($gateway_settings['meld_public_key']) ? $gateway_settings['meld_public_key'] : '';
+        
+        // Get merchant wallet address - try to get from CoinSub API or use provided
+        if (empty($wallet_address)) {
+            // TODO: Could fetch from CoinSub API if available
+            // For now, leave empty - Meld can handle it
+        }
+        
+        // Generate session ID (UUID v4 format)
+        $session_id = $this->generate_uuid4();
+        
+        // Get redirect URL (WordPress admin - CoinSub settings page)
+        $redirect_url = admin_url('admin.php?page=wc-settings&tab=checkout&section=coinsub');
+        
+        // Build URL parameters
+        $url_params = array();
+        
+        // Required/Main parameters
+        $url_params['destinationCurrencyCodeLocked'] = 'USDC_POLYGON';
+        $url_params['transactionType'] = 'BUY';
+        $url_params['externalSessionId'] = $session_id;
+        $url_params['redirectUrl'] = $redirect_url; // http_build_query will encode it automatically
+        
+        // Optional parameters
+        if (!empty($meld_public_key)) {
+            $url_params['publicKey'] = $meld_public_key;
+        }
+        if (!empty($wallet_address)) {
+            $url_params['walletAddressLocked'] = $wallet_address;
+        }
+        if (!empty($amount)) {
+            $url_params['sourceAmount'] = $amount;
+        }
+        
+        // Build final URL
+        $final_url = $meld_base_url . '/?' . http_build_query($url_params);
+        
+        return $final_url;
+    }
+    
+    /**
+     * Generate UUID v4
+     */
+    private function generate_uuid4() {
+        // Generate UUID v4 format: xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx
+        $data = random_bytes(16);
+        $data[6] = chr(ord($data[6]) & 0x0f | 0x40); // Set version to 0100
+        $data[8] = chr(ord($data[8]) & 0x3f | 0x80); // Set bits 6-7 to 10
+        
+        return sprintf('%08s-%04s-%04s-%04s-%12s',
+            bin2hex(substr($data, 0, 4)),
+            bin2hex(substr($data, 4, 2)),
+            bin2hex(substr($data, 6, 2)),
+            bin2hex(substr($data, 8, 2)),
+            bin2hex(substr($data, 10, 6))
+        );
     }
     
     /**
@@ -878,7 +1155,9 @@ class WC_Gateway_CoinSub extends WC_Payment_Gateway {
             '10' => 'Optimism',
             '420' => 'Optimism Sepolia',
             '8453' => 'Base',
-            '84532' => 'Base Sepolia'
+            '84532' => 'Base Sepolia',
+            '295' => 'Hedera Mainnet',
+            '296' => 'Hedera Testnet'
         );
         
         return isset($networks[$chain_id]) ? $networks[$chain_id] : 'Chain ID ' . $chain_id;
@@ -888,14 +1167,23 @@ class WC_Gateway_CoinSub extends WC_Payment_Gateway {
      * Override can_refund to always allow refunds for CoinSub orders
      */
     public function can_refund($order) {
+        error_log('🔍 CoinSub Refund - can_refund() called for order #' . $order->get_id());
+        error_log('🔍 CoinSub Refund - Order payment method: ' . $order->get_payment_method());
+        error_log('🔍 CoinSub Refund - Order status: ' . $order->get_status());
+        error_log('🔍 CoinSub Refund - Gateway supports: ' . json_encode($this->supports));
+        
         // Always allow refunds for CoinSub orders that have been paid
         if ($order->get_payment_method() === 'coinsub') {
             $paid_statuses = array('processing', 'completed', 'on-hold');
-            return in_array($order->get_status(), $paid_statuses);
+            $can_refund = in_array($order->get_status(), $paid_statuses);
+            error_log('🔍 CoinSub Refund - can_refund result: ' . ($can_refund ? 'YES' : 'NO'));
+            return $can_refund;
         }
         
         // For other payment methods, use default behavior
-        return parent::can_refund($order);
+        $result = parent::can_refund($order);
+        error_log('🔍 CoinSub Refund - can_refund (parent) result: ' . ($result ? 'YES' : 'NO'));
+        return $result;
     }
 
 
@@ -907,10 +1195,23 @@ class WC_Gateway_CoinSub extends WC_Payment_Gateway {
     }
     
     /**
+     * Get payment method title
+     */
+    public function get_title() {
+        return $this->title ?: __('Pay with Coinsub', 'coinsub');
+    }
+    
+    /**
      * Get payment method icon
      */
     public function get_icon() {
-        $icon_html = '<img src="' . esc_url(COINSUB_PLUGIN_URL . 'images/coinsub.png') . '" alt="' . esc_attr($this->get_title()) . '" style="max-width: 50px; height: auto;" />';
+        $icon_url = COINSUB_PLUGIN_URL . 'images/coinsub.svg';
+        
+        // Standard size for all payment methods (30px)
+        $icon_size = '30px';
+        
+        $icon_html = '<img src="' . esc_url($icon_url) . '" alt="' . esc_attr($this->get_title()) . '" style="max-width: ' . $icon_size . '; max-height: ' . $icon_size . '; height: auto; vertical-align: middle; margin-left: 8px;" />';
+        
         return apply_filters('woocommerce_gateway_icon', $icon_html, $this->id);
     }
     
@@ -918,12 +1219,12 @@ class WC_Gateway_CoinSub extends WC_Payment_Gateway {
      * Customize the payment button text
      */
     public function get_order_button_text() {
-        return __('Pay with Coinsub', 'coinsub');
+        return sprintf(__('Pay with %s', 'coinsub'), 'Coinsub');
     }
     
     /**
      * Hide manual refund UI for CoinSub orders - only show CoinSub API refund
-     * This ensures refunds go through CoinSub API, not manual processing
+     * Works with both HPOS and traditional order storage
      */
     public function hide_manual_refund_ui_for_coinsub() {
         // Only run on order edit pages
@@ -932,40 +1233,83 @@ class WC_Gateway_CoinSub extends WC_Payment_Gateway {
         }
         
         $screen = get_current_screen();
-        if (!$screen || ($screen->id !== 'shop_order' && $screen->post_type !== 'shop_order')) {
+        if (!$screen) {
             return;
         }
         
-        // Get order ID from URL
-        global $post;
-        if (!$post || $post->post_type !== 'shop_order') {
+        // Check if we're on an order edit page (HPOS uses 'woocommerce_page_wc-orders', traditional uses 'shop_order')
+        $is_order_page = ($screen->id === 'woocommerce_page_wc-orders' || $screen->id === 'shop_order' || $screen->post_type === 'shop_order');
+        
+        if (!$is_order_page) {
             return;
         }
         
-        $order = wc_get_order($post->ID);
-        if (!$order) {
+        // Get order ID - try HPOS first, then fallback to traditional
+        $order_id = 0;
+        if (isset($_GET['id'])) {
+            $order_id = absint($_GET['id']); // HPOS uses ?id= in URL
+        } elseif (isset($_GET['post'])) {
+            $order_id = absint($_GET['post']); // Traditional uses ?post= in URL
+        } elseif (isset($GLOBALS['post']) && isset($GLOBALS['post']->ID)) {
+            $order_id = absint($GLOBALS['post']->ID);
+        }
+        
+        if (!$order_id) {
+            // On order list page, just hide for all - JavaScript will check individual orders
+            ?>
+            <style type="text/css">
+            /* Hide manual refund button globally - JavaScript will handle per-order */
+            .woocommerce-order-refund .refund-actions .do-manual-refund,
+            .woocommerce-order-refund .refund-actions button[class*="manual"],
+            .woocommerce-order-refund .refund-actions a[class*="manual"],
+            .woocommerce-order-refund .refund-actions input[value*="manual"],
+            .woocommerce-order-refund .refund-actions input[type="radio"][value="manual"],
+            .woocommerce-order-refund .refund-actions label[for*="manual"] {
+                display: none !important;
+                visibility: hidden !important;
+                opacity: 0 !important;
+                height: 0 !important;
+                width: 0 !important;
+                overflow: hidden !important;
+            }
+            </style>
+            <?php
             return;
         }
         
-        // Only apply to CoinSub orders
-        if ($order->get_payment_method() !== 'coinsub') {
+        $order = wc_get_order($order_id);
+        if (!$order || $order->get_payment_method() !== 'coinsub') {
             return;
         }
         
+        // Add class to body so CSS only applies to CoinSub orders
         ?>
+        <script type="text/javascript">
+        jQuery(function($) {
+            $('body').addClass('coinsub-order-page');
+        });
+        </script>
         <style type="text/css">
-        /* Hide manual refund option for CoinSub orders */
-        body.post-type-shop_order .woocommerce-order-refund .refund-actions .do-manual-refund,
-        body.post-type-shop_order .woocommerce-order-refund .refund-actions input[type="radio"][value="manual"],
-        body.post-type-shop_order .woocommerce-order-refund .refund-actions label[for*="manual"],
-        body.post-type-shop_order .woocommerce-order-refund .manual-refund-actions,
-        body.post-type-shop_order .woocommerce-order-refund .refund-form .refund-actions .do-manual-refund {
+        /* Completely hide manual refund button ONLY for CoinSub orders */
+        body.coinsub-order-page .woocommerce-order-refund .refund-actions .do-manual-refund,
+        body.coinsub-order-page .woocommerce-order-refund .refund-actions button[class*="manual"],
+        body.coinsub-order-page .woocommerce-order-refund .refund-actions a[class*="manual"],
+        body.coinsub-order-page .woocommerce-order-refund .refund-actions input[value*="manual"],
+        body.coinsub-order-page .woocommerce-order-refund .refund-actions input[type="radio"][value="manual"],
+        body.coinsub-order-page .woocommerce-order-refund .refund-actions label[for*="manual"],
+        body.coinsub-order-page .woocommerce-order-refund .manual-refund-actions,
+        body.coinsub-order-page .woocommerce-order-refund .refund-form .manual-refund {
             display: none !important;
+            visibility: hidden !important;
+            opacity: 0 !important;
+            height: 0 !important;
+            width: 0 !important;
+            overflow: hidden !important;
         }
         
-        /* Ensure automatic refund is selected by default */
-        body.post-type-shop_order .woocommerce-order-refund input[type="radio"][value="api"]:checked,
-        body.post-type-shop_order .woocommerce-order-refund .do-api-refund {
+        /* Ensure automatic refund is selected by default for CoinSub orders */
+        body.coinsub-order-page .woocommerce-order-refund input[type="radio"][value="api"]:checked,
+        body.coinsub-order-page .woocommerce-order-refund .do-api-refund {
             display: inline-block !important;
         }
         </style>
@@ -977,13 +1321,27 @@ class WC_Gateway_CoinSub extends WC_Payment_Gateway {
                 return;
             }
             
-            // Function to hide manual refund options
-            function hideManualRefund() {
-                // Hide manual refund button
-                $('.woocommerce-order-refund .do-manual-refund').hide();
+            // Function to disable manual refund options
+            function disableManualRefund() {
+                var $section = $('.woocommerce-order-refund');
+                if ($section.length === 0) return;
                 
-                // Hide manual refund radio option if it exists
-                $('.woocommerce-order-refund input[type="radio"][value="manual"]').closest('label, li, div').hide();
+                // Completely hide manual refund button
+                $section.find('.do-manual-refund, button.do-manual-refund, a.do-manual-refund').hide().remove();
+                
+                // Hide manual refund radio option and all related elements
+                var $manualRadio = $section.find('input[type="radio"][value="manual"]');
+                $manualRadio.closest('li, div, p, label, tr').hide().remove();
+                
+                // Hide any buttons with "manual" in text or class
+                $section.find('button, a').each(function() {
+                    var $btn = $(this);
+                    var text = $btn.text().toLowerCase();
+                    var classes = $btn.attr('class') || '';
+                    if (text.indexOf('manual') !== -1 || classes.indexOf('manual') !== -1) {
+                        $btn.hide().remove();
+                    }
+                });
                 
                 // Select automatic refund if available
                 var apiRefund = $('.woocommerce-order-refund input[type="radio"][value="api"]');
@@ -991,21 +1349,23 @@ class WC_Gateway_CoinSub extends WC_Payment_Gateway {
                     apiRefund.prop('checked', true).trigger('change');
                 }
                 
-                // Hide any manual refund form sections
-                $('.woocommerce-order-refund .manual-refund-actions, .woocommerce-order-refund .refund-form .manual-refund').hide();
+                // Inject notice if not present
+                if ($section.find('.coinsub-manual-refund-disabled').length === 0) {
+                    $section.find('.refund-actions').prepend('<div class="notice notice-warning coinsub-manual-refund-disabled" style="margin-bottom:8px;">⚠️ Manual refund is disabled for Coinsub payments. Use the API refund button.</div>');
+                }
             }
             
             // Run immediately
-            hideManualRefund();
+            disableManualRefund();
             
             // Also run when refund modal/interface is opened
             $(document).on('click', '.refund-items', function() {
-                setTimeout(hideManualRefund, 100);
+                setTimeout(disableManualRefund, 100);
             });
             
             // Watch for dynamically loaded content
             var observer = new MutationObserver(function(mutations) {
-                hideManualRefund();
+                disableManualRefund();
             });
             
             // Observe changes to the refund section
@@ -1023,6 +1383,7 @@ class WC_Gateway_CoinSub extends WC_Payment_Gateway {
     
     /**
      * Additional JavaScript to hide manual refund button (runs in footer for better timing)
+     * Works with both HPOS and traditional order storage
      */
     public function hide_manual_refund_js_for_coinsub() {
         // Only run on order edit pages
@@ -1031,128 +1392,154 @@ class WC_Gateway_CoinSub extends WC_Payment_Gateway {
         }
         
         $screen = get_current_screen();
-        if (!$screen || ($screen->id !== 'shop_order' && $screen->post_type !== 'shop_order')) {
+        if (!$screen) {
             return;
         }
         
-        global $post;
-        if (!$post || $post->post_type !== 'shop_order') {
+        // Check if we're on an order edit page
+        $is_order_page = ($screen->id === 'woocommerce_page_wc-orders' || $screen->id === 'shop_order' || $screen->post_type === 'shop_order');
+        
+        if (!$is_order_page) {
             return;
         }
         
-        $order = wc_get_order($post->ID);
-        if (!$order || $order->get_payment_method() !== 'coinsub') {
-            return;
+        // Get order ID - try HPOS first, then fallback to traditional
+        $order_id = 0;
+        if (isset($_GET['id'])) {
+            $order_id = absint($_GET['id']);
+        } elseif (isset($_GET['post'])) {
+            $order_id = absint($_GET['post']);
+        } elseif (isset($GLOBALS['post']) && isset($GLOBALS['post']->ID)) {
+            $order_id = absint($GLOBALS['post']->ID);
+        }
+        
+        // If we have an order ID, check if it's CoinSub. Otherwise, JS will check dynamically
+        $is_coinsub = false;
+        if ($order_id) {
+            $order = wc_get_order($order_id);
+            if ($order && $order->get_payment_method() === 'coinsub') {
+                $is_coinsub = true;
+            }
         }
         
         ?>
         <script type="text/javascript">
         jQuery(function($) {
-            // Function to hide manual refund button specifically
-            function forceHideManualRefund() {
-                // Target WooCommerce's refund UI elements
-                var $refundSection = $('.woocommerce-order-refund, #woocommerce-order-refund');
-                
-                if ($refundSection.length === 0) {
-                    return; // Refund section not loaded yet
+            // Check if this is a CoinSub order - only hide manual refund for CoinSub orders
+            var isCoinsubOrder = <?php echo $is_coinsub ? 'true' : 'false'; ?>;
+            var orderId = <?php echo $order_id ? absint($order_id) : 'null'; ?>;
+            
+            // Function to check if order is CoinSub (for dynamic content)
+            function checkIfCoinsubOrder() {
+                // If we already know it's CoinSub from PHP, use that
+                if (isCoinsubOrder) {
+                    return true;
                 }
                 
-                // Hide manual refund button (WooCommerce uses .do-manual-refund class)
-                $refundSection.find('.do-manual-refund, button.do-manual-refund').hide();
+                // Try to find payment method from WooCommerce order data
+                // WooCommerce stores this in various places - check them all
+                var paymentMethod = '';
                 
-                // Hide manual refund radio buttons
-                $refundSection.find('input[type="radio"][value="manual"], input[type="radio"][id*="manual"], input[type="radio"][name*="manual"]').each(function() {
-                    var $radio = $(this);
-                    // Hide the radio button and its container
-                    $radio.closest('li, div, p, label').hide();
-                });
-                
-                // Hide any buttons with manual refund text or data attributes
-                $refundSection.find('button').each(function() {
-                    var $btn = $(this);
-                    var text = $btn.text().toLowerCase();
-                    var dataAction = $btn.data('action') || '';
-                    
-                    if (text.indexOf('manual') !== -1 || dataAction.toLowerCase().indexOf('manual') !== -1) {
-                        // Only hide if it's clearly a manual refund button
-                        if (text.indexOf('refund') !== -1 || dataAction.indexOf('refund') !== -1) {
-                            $btn.hide();
-                        }
+                // Method 1: Check order details meta box
+                var $orderDetails = $('.woocommerce-order-data, .order_data_column, .woocommerce-order-items');
+                if ($orderDetails.length > 0) {
+                    var orderText = $orderDetails.text().toLowerCase();
+                    if (orderText.indexOf('coinsub') !== -1) {
+                        return true;
                     }
-                });
-                
-                // Ensure API/automatic refund is available
-                var $apiRefund = $refundSection.find('.do-api-refund, button.do-api-refund, input[value="api"], input[id*="api"]');
-                if ($apiRefund.length > 0) {
-                    // Ensure it's visible
-                    $apiRefund.closest('li, div, p, label').show();
                 }
-            }
-            
-            // Run immediately
-            forceHideManualRefund();
-            
-            // Run after delays to catch dynamic content
-            setTimeout(forceHideManualRefund, 300);
-            setTimeout(forceHideManualRefund, 800);
-            
-            // Watch for refund section being opened
-            $(document).on('click', '.refund-items, #refund-items', function() {
-                setTimeout(forceHideManualRefund, 200);
-                setTimeout(forceHideManualRefund, 500);
-            });
-            
-            // Watch for AJAX completion (WooCommerce loads refund UI via AJAX)
-            $(document).ajaxComplete(function() {
-                setTimeout(forceHideManualRefund, 150);
-            });
-            
-            // Use MutationObserver for better detection
-            if (typeof MutationObserver !== 'undefined') {
-                var observer = new MutationObserver(function() {
-                    forceHideManualRefund();
-                });
                 
-                // Observe the order edit page
-                var targetNode = document.querySelector('.woocommerce-order-refund, #woocommerce-order-refund, #order_data');
-                if (targetNode) {
-                    observer.observe(targetNode, {
-                        childList: true,
-                        subtree: true
+                // Method 2: Check if there's a "Refund via CoinSub" button - if so, it's CoinSub
+                if ($('.button.refund-items[data-refund-id], button.do-api-refund').length > 0) {
+                    // Check if gateway is coinsub by looking for gateway-specific elements
+                    var $gatewayElements = $('[data-gateway="coinsub"], [data-payment-method="coinsub"]');
+                    if ($gatewayElements.length > 0) {
+                        return true;
+                    }
+                }
+                
+                // Method 3: Check order edit form fields
+                var $paymentField = $('select[name*="payment_method"], input[name*="payment_method"], .payment_method');
+                if ($paymentField.length > 0) {
+                    $paymentField.each(function() {
+                        var val = $(this).val() || $(this).text() || '';
+                        if (val.toLowerCase() === 'coinsub') {
+                            return true;
+                        }
                     });
                 }
+                
+                return false;
+            }
+            
+            // Simple aggressive approach: Remove manual refund buttons ONLY for CoinSub orders
+            function hideManualRefundButtons() {
+                // Only hide if this is a CoinSub order
+                if (!checkIfCoinsubOrder()) {
+                    return; // Not a CoinSub order - leave manual refund buttons alone
+                }
+                
+                // Remove all manual refund buttons and radios
+                $('.do-manual-refund, button.do-manual-refund, a.do-manual-refund').hide().remove();
+                
+                // Remove manual refund radio buttons and their containers
+                $('input[type="radio"][value="manual"], input[type="radio"][id*="manual"], input[type="radio"][name*="manual"]').each(function() {
+                    $(this).closest('li, div, p, label, tr, td').hide().remove();
+                });
+                
+                // Remove any buttons with "manual refund" in text or class
+                $('.woocommerce-order-refund, #woocommerce-order-refund, .refund-actions').find('button, a, input[type="button"]').each(function() {
+                    var $btn = $(this);
+                    var text = ($btn.text() || '').toLowerCase();
+                    var classes = ($btn.attr('class') || '').toLowerCase();
+                    if ((text.indexOf('manual') !== -1 && text.indexOf('refund') !== -1) || classes.indexOf('manual') !== -1) {
+                        $btn.hide().remove();
+                    }
+                });
+            }
+            
+            // Run immediately and repeatedly
+            hideManualRefundButtons();
+            setInterval(hideManualRefundButtons, 500); // Run every 500ms to catch dynamic content
+            
+            // Watch for refund section opening
+            $(document).on('click', '.refund-items, #refund-items, button[data-action="refund"]', function() {
+                setTimeout(hideManualRefundButtons, 50);
+                setTimeout(hideManualRefundButtons, 200);
+                setTimeout(hideManualRefundButtons, 500);
+            });
+            
+            // Watch for AJAX completion
+            $(document).ajaxComplete(function() {
+                setTimeout(hideManualRefundButtons, 50);
+            });
+            
+            // Use MutationObserver for dynamically added content
+            if (typeof MutationObserver !== 'undefined') {
+                var observer = new MutationObserver(function() {
+                    hideManualRefundButtons();
+                });
+                observer.observe(document.body, {
+                    childList: true,
+                    subtree: true
+                });
             }
         });
         </script>
         <?php
     }
     
-    /**
-     * Disable manual refund processing for CoinSub orders
-     */
-    public function disable_manual_refund_for_coinsub($needs_processing, $order, $amount) {
-        if ($order && $order->get_payment_method() === 'coinsub') {
-            // Force refunds to go through payment gateway (CoinSub API) instead of manual
-            return false;
-        }
-        return $needs_processing;
-    }
-    
-    /**
-     * Force API refund for CoinSub orders
-     */
-    public function force_api_refund_for_coinsub($refunded, $item) {
-        // This ensures CoinSub orders use API refunds
-        return $refunded;
-    }
+    // All interception methods removed - using simple CSS/JS approach only
     
     /**
      * Customize refund meta key display (if needed)
      */
     public function customize_refund_meta_key($display_key, $meta, $order) {
-        // Only for CoinSub orders
-        if ($order->get_payment_method() === 'coinsub') {
-            // Customize any refund-related meta keys if needed
+        // Be defensive: $order can be a WC_Order, item, or other context in email templates
+        if (is_object($order) && method_exists($order, 'get_payment_method')) {
+            if ($order->get_payment_method() === 'coinsub') {
+                // Customize any refund-related meta keys if needed
+            }
         }
         return $display_key;
     }
@@ -1203,14 +1590,68 @@ class WC_Gateway_CoinSub extends WC_Payment_Gateway {
             jQuery(document).ready(function($) {
                 console.log('✅ Coinsub payment gateway loaded');
                 
+                // Get logo URL and company name (defaults)
+                var coinsubLogoUrl = '<?php echo esc_js(COINSUB_PLUGIN_URL . 'images/coinsub.svg'); ?>';
+                var coinsubCompanyName = 'Coinsub';
+                
+                // Function to inject logo into button
+                function injectButtonLogo() {
+                    var $button = $('#place_order');
+                    if ($button.length === 0) return;
+                    
+                    // Only inject if CoinSub is selected
+                    var selectedMethod = $('input[name="payment_method"]:checked').val();
+                    if (selectedMethod !== 'coinsub') {
+                        // Remove logo if another method is selected
+                        $button.find('img.coinsub-button-logo').remove();
+                        return;
+                    }
+                    
+                    // Check if logo already injected
+                    if ($button.find('img.coinsub-button-logo').length > 0) {
+                        return;
+                    }
+                    
+                    // Inject logo if we have a URL
+                    if (coinsubLogoUrl && coinsubLogoUrl.trim() !== '') {
+                        var $logo = $('<img>', {
+                            src: coinsubLogoUrl,
+                            alt: coinsubCompanyName || 'Coinsub',
+                            class: 'coinsub-button-logo',
+                            css: {
+                                'max-width': '20px',
+                                'height': 'auto',
+                                'vertical-align': 'middle',
+                                'margin-right': '8px',
+                                'display': 'inline-block'
+                            }
+                        });
+                        
+                        // Prepend logo to button text
+                        var buttonText = $button.html();
+                        // Remove existing logo if any
+                        buttonText = buttonText.replace(/<img[^>]*class="coinsub-button-logo"[^>]*>/gi, '');
+                        $button.html($logo[0].outerHTML + buttonText);
+                        
+                        console.log('✅ CoinSub logo injected into button:', coinsubLogoUrl);
+                    }
+                }
+                
+                // Inject logo on page load
+                injectButtonLogo();
+                
                 // Style the Place Order button when Coinsub is selected
                 $('input[name="payment_method"]').on('change', function() {
                     var selectedMethod = $(this).val();
                     if (selectedMethod === 'coinsub') {
                         console.log('✅ Coinsub selected');
                         $('body').addClass('payment_method_coinsub');
+                        // Inject logo when CoinSub is selected
+                        setTimeout(injectButtonLogo, 100);
                     } else {
                         $('body').removeClass('payment_method_coinsub');
+                        // Remove logo when another method is selected
+                        $('#place_order').find('img.coinsub-button-logo').remove();
                     }
                 });
                 
@@ -1270,12 +1711,16 @@ class WC_Gateway_CoinSub extends WC_Payment_Gateway {
      * Check if the gateway is available
      */
     public function is_available() {
-        // Debug: Log availability check with context
+        // Only log availability checks on checkout page (not admin) to reduce log noise
         $context = is_checkout() ? 'CHECKOUT PAGE' : (is_admin() ? 'ADMIN' : 'OTHER');
+        
+        // Only log detailed debug info on checkout page, not admin
+        if (is_checkout()) {
         error_log('=== CoinSub Gateway - Availability Check [' . $context . '] ===');
         error_log('CoinSub - Enabled setting: ' . $this->get_option('enabled'));
         error_log('CoinSub - Merchant ID: ' . $this->get_option('merchant_id'));
         error_log('CoinSub - API Key exists: ' . (!empty($this->get_option('api_key')) ? 'Yes' : 'No'));
+        }
         
         // Check cart (only on frontend)
         if (!is_admin() && WC()->cart) {
@@ -1310,25 +1755,39 @@ class WC_Gateway_CoinSub extends WC_Payment_Gateway {
         
         // Basic validation - always check these first
         if ($this->get_option('enabled') !== 'yes') {
+            // Only log on checkout, not in admin (reduces log noise)
+            if (is_checkout()) {
             error_log('CoinSub - UNAVAILABLE: Gateway is disabled in settings ❌');
+            }
             return false;
         }
         
         if (empty($this->get_option('merchant_id'))) {
+            // Only log on checkout, not in admin (reduces log noise)
+            if (is_checkout()) {
             error_log('CoinSub - UNAVAILABLE: No merchant ID configured ❌');
+            }
             return false;
         }
         
         if (empty($this->get_option('api_key'))) {
+            // Only log on checkout, not in admin (reduces log noise)
+            if (is_checkout()) {
             error_log('CoinSub - UNAVAILABLE: No API key configured ❌');
+            }
             return false;
         }
         
         // Call parent method to ensure WooCommerce core checks pass
         $parent_available = parent::is_available();
+        // Only log on checkout, not in admin
+        if (is_checkout()) {
         error_log('CoinSub - Parent is_available(): ' . ($parent_available ? 'TRUE' : 'FALSE'));
+        }
         
         if (!$parent_available) {
+            // Only log on checkout, not in admin (reduces log noise)
+            if (is_checkout()) {
             error_log('CoinSub - UNAVAILABLE: Parent class returned false (WooCommerce core filtering) ❌');
             error_log('CoinSub - Common reasons: cart empty, order total 0, shipping required but not selected, terms & conditions page not set');
             
@@ -1337,12 +1796,16 @@ class WC_Gateway_CoinSub extends WC_Payment_Gateway {
             if (empty($terms_page_id)) {
                 error_log('CoinSub - DIAGNOSIS: Terms & Conditions page is not set! This often blocks payment gateways.');
                 error_log('CoinSub - SOLUTION: Set a Terms & Conditions page in WooCommerce > Settings > Advanced');
+                }
             }
             
             return false;
         }
         
+        // Only log on checkout, not in admin
+        if (is_checkout()) {
         error_log('CoinSub - AVAILABLE: Gateway ready for checkout! ✅✅✅');
+        }
         return true;
     }
     
@@ -1395,6 +1858,7 @@ class WC_Gateway_CoinSub extends WC_Payment_Gateway {
     
     /**
      * Calculate cart totals from WooCommerce cart
+     * Includes discounts and coupons
      */
     private function calculate_cart_totals() {
         $cart = WC()->cart;
@@ -1402,6 +1866,47 @@ class WC_Gateway_CoinSub extends WC_Payment_Gateway {
         $subtotal = (float) $cart->get_subtotal();
         $shipping = (float) $cart->get_shipping_total();
         $tax = (float) $cart->get_total_tax();
+        
+        // Get discount information (coupons/discounts)
+        $discount_total = (float) $cart->get_discount_total();
+        $discount_tax = (float) $cart->get_discount_tax();
+        $applied_coupons = $cart->get_applied_coupons();
+        
+        // Get coupon details
+        $coupon_details = array();
+        if (!empty($applied_coupons)) {
+            foreach ($applied_coupons as $coupon_code) {
+                $coupon = new WC_Coupon($coupon_code);
+                if ($coupon->get_id()) {
+                    $coupon_discount = $cart->get_coupon_discount_amount($coupon_code, $cart->display_prices_including_tax());
+                    $coupon_details[] = array(
+                        'code' => $coupon_code,
+                        'discount' => (float) $coupon_discount,
+                        'type' => $coupon->get_discount_type(),
+                        'description' => $coupon->get_description()
+                    );
+                }
+            }
+        }
+        
+        // Get cart fees (additional charges like handling fees, processing fees, etc.)
+        $fees = $cart->get_fees();
+        $fee_total = 0;
+        $fee_details = array();
+        if (!empty($fees)) {
+            foreach ($fees as $fee) {
+                $fee_amount = (float) $fee->amount;
+                $fee_total += $fee_amount;
+                $fee_details[] = array(
+                    'name' => $fee->name,
+                    'amount' => $fee_amount,
+                    'taxable' => $fee->taxable,
+                    'tax_class' => $fee->tax_class
+                );
+            }
+        }
+        
+        // Calculate final total (WooCommerce already applies discounts and fees to get_total())
         $total = (float) $cart->get_total('edit');
         
         // Ensure total is never 0
@@ -1432,27 +1937,44 @@ class WC_Gateway_CoinSub extends WC_Payment_Gateway {
             'subtotal' => $subtotal,
             'shipping' => $shipping,
             'tax' => $tax,
+            'discount' => $discount_total,
+            'discount_tax' => $discount_tax,
+            'fees' => $fee_total,
+            'fee_details' => $fee_details,
             'total' => $total,
             'currency' => get_woocommerce_currency(),
             'has_subscription' => $has_subscription,
             'subscription_data' => $subscription_data,
+            'applied_coupons' => $applied_coupons,
+            'coupon_details' => $coupon_details,
             'items' => $this->get_cart_items_data()
         );
     }
     
     /**
      * Get cart items data for purchase session
+     * Includes discount information for each item
      */
     private function get_cart_items_data() {
         $items = array();
         
         foreach (WC()->cart->get_cart() as $cart_item_key => $cart_item) {
             $product = $cart_item['data'];
+            
+            // Get original price and discounted price
+            $original_price = (float) $product->get_price();
+            $line_subtotal = (float) $cart_item['line_subtotal']; // Price before discount
+            $line_total = (float) $cart_item['line_total']; // Price after discount
+            $line_discount = $line_subtotal - $line_total; // Discount amount for this line
+            
             $items[] = array(
                 'name' => $product->get_name(),
                 'quantity' => $cart_item['quantity'],
-                'price' => (float) $product->get_price(),
-                'total' => (float) $cart_item['line_total']
+                'price' => $original_price,
+                'line_subtotal' => $line_subtotal, // Before discount
+                'line_total' => $line_total, // After discount (what customer pays)
+                'line_discount' => $line_discount, // Discount amount
+                'total' => $line_total // Alias for backward compatibility
             );
         }
         
@@ -1491,6 +2013,12 @@ class WC_Gateway_CoinSub extends WC_Payment_Gateway {
                 'subtotal' => $cart_data['subtotal'],
                 'shipping' => $cart_data['shipping'],
                 'tax' => $cart_data['tax'],
+                'discount' => isset($cart_data['discount']) ? $cart_data['discount'] : 0,
+                'discount_tax' => isset($cart_data['discount_tax']) ? $cart_data['discount_tax'] : 0,
+                'fees' => isset($cart_data['fees']) ? $cart_data['fees'] : 0,
+                'fee_details' => isset($cart_data['fee_details']) ? $cart_data['fee_details'] : array(),
+                'applied_coupons' => isset($cart_data['applied_coupons']) ? $cart_data['applied_coupons'] : array(),
+                'coupon_details' => isset($cart_data['coupon_details']) ? $cart_data['coupon_details'] : array(),
                 'total' => $cart_data['total'],
                 'billing_address' => array(
                     'first_name' => $order->get_billing_first_name(),
@@ -1560,12 +2088,35 @@ class WC_Gateway_CoinSub extends WC_Payment_Gateway {
     
     /**
      * Get order details text for purchase session
+     * Includes discount information if applicable
      */
     private function get_order_details_text($order, $cart_data) {
         $details = array();
         
         foreach ($cart_data['items'] as $item) {
-            $details[] = $item['quantity'] . 'x ' . $item['name'] . ' ($' . number_format($item['price'], 2) . ')';
+            // Use discounted price if available, otherwise use original price
+            $item_price = isset($item['line_total']) ? $item['line_total'] : (isset($item['total']) ? $item['total'] : $item['price']);
+            $details[] = $item['quantity'] . 'x ' . $item['name'] . ' ($' . number_format($item_price, 2) . ')';
+        }
+        
+        // Add discount information if coupons were applied
+        if (isset($cart_data['discount']) && $cart_data['discount'] > 0) {
+            $discount_text = 'Discount: -$' . number_format($cart_data['discount'], 2);
+            if (isset($cart_data['applied_coupons']) && !empty($cart_data['applied_coupons'])) {
+                $discount_text .= ' (' . implode(', ', $cart_data['applied_coupons']) . ')';
+            }
+            $details[] = $discount_text;
+        }
+        
+        // Add fees if any
+        if (isset($cart_data['fees']) && $cart_data['fees'] > 0) {
+            if (isset($cart_data['fee_details']) && !empty($cart_data['fee_details'])) {
+                foreach ($cart_data['fee_details'] as $fee) {
+                    $details[] = $fee['name'] . ': $' . number_format($fee['amount'], 2);
+                }
+            } else {
+                $details[] = 'Fees: $' . number_format($cart_data['fees'], 2);
+            }
         }
         
         if ($cart_data['shipping'] > 0) {

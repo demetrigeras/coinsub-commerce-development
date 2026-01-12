@@ -21,8 +21,8 @@ class CoinSub_Admin_Logs {
     public function add_admin_menu() {
         add_submenu_page(
             'woocommerce',
-            'CoinSub Logs',
-            'CoinSub Logs',
+            'Coinsub Logs',
+            'Coinsub Logs',
             'manage_woocommerce',
             'coinsub-logs',
             array($this, 'display_logs_page')
@@ -41,7 +41,7 @@ class CoinSub_Admin_Logs {
         
         ?>
         <div class="wrap">
-            <h1>🔍 CoinSub Debug Logs</h1>
+            <h1>🔍 Coinsub Debug Logs</h1>
             
             <div style="background: #fff; padding: 20px; border: 1px solid #ccc; margin: 20px 0;">
                 <div style="margin: 20px 0;">
@@ -55,7 +55,7 @@ class CoinSub_Admin_Logs {
                 $logs = $this->get_coinsub_logs(200);
                 
                 if (empty($logs)) {
-                    echo '<div class="notice notice-warning"><p>⚠️ No CoinSub logs found yet.</p></div>';
+                    echo '<div class="notice notice-warning"><p>⚠️ No Coinsub logs found yet.</p></div>';
                     echo '<h3>Enable Debug Logging:</h3>';
                     echo '<p>Add this to your <code>wp-config.php</code> file:</p>';
                     echo '<pre style="background:#f5f5f5;padding:15px;border-radius:5px;overflow-x:auto;">define(\'WP_DEBUG\', true);
@@ -89,7 +89,7 @@ define(\'WP_DEBUG_DISPLAY\', false);</pre>';
                 <h3>🎯 How to Use This:</h3>
                 <ol>
                     <li>Make sure debug logging is enabled (see above)</li>
-                    <li>Go to your store and try to checkout with CoinSub</li>
+                    <li>Go to your store and try to checkout with Coinsub</li>
                     <li>Come back here and click "🔄 Refresh"</li>
                     <li>You'll see exactly what happened!</li>
                 </ol>
